@@ -1,0 +1,35 @@
+[package]
+name = "rpt-advanced-webrtc-gateway"
+version = "0.1.0-alpha1"
+rust-version = "1.88"
+edition = "2024"
+license = "GPL-2.0-or-later"
+description = "RPT Advanced browser audio gateway"
+publish = false
+
+[dependencies]
+rptadv-station-ipc = { git = "https://github.com/cpeter1207/rpt_advanced", rev = "99c1867b09d128dabc4f537d0800fa6df7381622" }
+rptadv-jitter-client = { git = "https://github.com/cpeter1207/rpt_advanced", rev = "99c1867b09d128dabc4f537d0800fa6df7381622" }
+rptadv-endpoint-audio = { git = "https://github.com/cpeter1207/rpt-advanced-endpoint-audio", rev = "ef7fbc0e6280814d6c7ec6d22dae39677d127f7c" }
+uuid = { version = "1", default-features = false, features = ["serde"] }
+rptadv-peer-support = { git = "https://github.com/cpeter1207/rpt_advanced", rev = "99c1867b09d128dabc4f537d0800fa6df7381622", default-features = false }
+libloading = "0.8"
+ring = "0.17.14"
+rustls = { version = "=0.23.45", default-features = false, features = ["ring", "std", "tls12"] }
+tokio = { version = "=1.54.1", default-features = false, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+rptadv-codec-client = { git = "https://github.com/cpeter1207/rptadv-codec-adapters", rev = "8596809c3ff8493d705bc2f65371e9f0b6e4fef2" }
+rptadv-json = { git = "https://github.com/cpeter1207/rpt_advanced", rev = "99c1867b09d128dabc4f537d0800fa6df7381622" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+str0m = { version = "=0.24.1", default-features = false, features = ["openssl"] }
+turn-client-proto = "=0.8.0"
+turn-client-rustls = "=0.2.0"
+zeroize = "1.9.0"
+
+[patch.crates-io]
+turn-client-rustls = { git = "https://github.com/cpeter1207/rpt_advanced", rev = "99c1867b09d128dabc4f537d0800fa6df7381622" }
+
+[dependencies.rptadv-gateway-media-sdk]
+package = "rptadv-gateway-pcm-sdk"
+git = "https://github.com/cpeter1207/rpt-advanced-asl-gateway"
+rev = "0f4b9e8d8cd0196e122d977d2bb4ea7a1133a760"

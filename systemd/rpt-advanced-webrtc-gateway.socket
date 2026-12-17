@@ -1,0 +1,13 @@
+[Unit]
+Description=RPT Advanced browser audio endpoint
+
+[Socket]
+ListenStream=/run/rpt-advanced-webrtc-gateway.sock
+SocketUser=rpt-advanced
+SocketMode=0600
+Accept=yes
+MaxConnections=1
+Backlog=1
+TriggerLimitIntervalSec=60
+TriggerLimitBurst=6
+RemoveOnStop=yes

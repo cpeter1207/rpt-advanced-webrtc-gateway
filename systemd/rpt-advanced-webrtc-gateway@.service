@@ -1,0 +1,27 @@
+[Unit]
+Description=RPT Advanced browser audio worker
+
+[Service]
+Type=notify
+NotifyAccess=main
+TimeoutStartSec=75s
+WatchdogSec=20s
+TimeoutAbortSec=2s
+TimeoutStopSec=3s
+StandardInput=socket
+StandardOutput=null
+StandardError=journal
+Environment=LD_LIBRARY_PATH=/usr/lib/@MULTIARCH@/rpt_advanced
+ImportCredential=rpt-advanced.turn.*
+ExecStart=/usr/libexec/rpt-advanced-webrtc-gateway rpt-advanced
+DynamicUser=yes
+User=rpt-advanced-webrtc
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+CapabilityBoundingSet=
+LimitCORE=0
+UMask=0077

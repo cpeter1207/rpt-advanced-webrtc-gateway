@@ -1,0 +1,373 @@
+use super::*;
+use crate::transport::{Binding, WebRtcObservation};
+use std::os::unix::net::UnixStream;
+use std::time::Duration;
+
+fn id(n: u128) -> Id {
+    Id::from_u128(n)
+}
+fn live(owner: u64) -> Observed {
+    Observed {
+        active_revision: Some("current".into()),
+        status_ready: true,
+        owners: [(id(7), owner), (id(8), 1)].into(),
+    }
+}
+fn binding(session: u128, ice_generation: u64) -> Binding {
+    Binding {
+        key: WorkKey {
+            port: id(7),
+            session: id(session),
+            ice_generation,
+        },
+        station_generation: 77,
+        revision: "current".into(),
+        direction: Direction::ReceiveOnly,
+    }
+}
+fn admission(binding: Binding) -> Admission {
+    let observation = WebRtcObservation {
+        binding: id(23),
+        connection_generation: binding.key.ice_generation,
+        graph_generation: 0,
+        transceive: false,
+        anchor: None,
+        codec_input: None,
+        decoded: None,
+        sender_rate: None,
+        receiver_quality: vec![],
+    };
+    Admission {
+        binding,
+        observation: Arc::new(Mutex::new(observation)),
+        closed: Arc::default(),
+        until: Instant::now() + Duration::from_secs(5),
+        keys: None,
+    }
+}
+fn grant(generation: u64) -> Grant {
+    Grant {
+        station: id(1),
+        worker: id(2),
+        endpoint: id(100 + generation as u128),
+        rate: 48000,
+        downlink: 0,
+        uplink: 0,
+        generation,
+        expires: now_ns() + 2_000_000_000,
+    }
+}
+
+#[test]
+fn replacing_a_port_or_the_station_revokes_only_affected_grants() {
+    let bridge = Bridge::new(
+        id(1),
+        id(2),
+        live(77),
+        crate::transport::load_pcm_sdk().unwrap(),
+    );
+    let request = binding(33, 1);
+    let other = Binding {
+        key: WorkKey {
+            port: id(8),
+            ..request.key
+        },
+        station_generation: 1,
+        ..request.clone()
+    };
+    let first = bridge.admission(&request).unwrap();
+    let second = bridge.admission(&other).unwrap();
+    bridge.refresh(live(77));
+    assert!(!first.load(Ordering::Acquire));
+    let pending = admission(request.clone());
+    let closed = pending.closed.clone();
+    let _route = bridge.attach(pending).unwrap();
+    assert_eq!(bridge.inventory().len(), 1);
+    bridge.refresh(live(78));
+    assert!(first.load(Ordering::Acquire));
+    assert!(closed.load(Ordering::Acquire));
+    assert!(bridge.inventory().is_empty());
+    assert!(!second.load(Ordering::Acquire));
+    assert!(bridge.admission(&request).is_none());
+    assert!(bridge.attach(admission(request.clone())).is_err());
+    bridge.refresh(Observed {
+        active_revision: Some("next".into()),
+        ..live(78)
+    });
+    assert!(second.load(Ordering::Acquire));
+    assert!(bridge.admission(&other).is_none());
+}
+
+#[tokio::test]
+async fn redirect_fences_the_old_descriptor_before_successor_delivery() {
+    let bridge = Bridge::new(
+        id(1),
+        id(2),
+        live(77),
+        crate::transport::load_pcm_sdk().unwrap(),
+    );
+    let request = binding(33, 1);
+    let key = request.key;
+    let pending = admission(request.clone());
+    let closed = pending.closed.clone();
+    let observation = pending.observation.clone();
+    let mut routes = bridge.attach(pending).unwrap();
+    assert!(bridge.attach(admission(request.clone())).is_err());
+    assert_eq!(bridge.inventory()[0].endpoint, None);
+    let (a, b) = UnixStream::pair().unwrap();
+    let g = grant(41);
+    assert!(!bridge.renew(key, &g));
+    assert!(!bridge.mute(key, g.endpoint, true));
+    let missing = Grant {
+        endpoint: Id::nil(),
+        ..g.clone()
+    };
+    let offer = missing.offer(&a).unwrap();
+    assert_eq!(
+        bridge
+            .install(&b, key, missing, false)
+            .err()
+            .unwrap()
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    assert!(offer.confirm().is_err());
+    let narrow = Grant {
+        rate: 8000,
+        ..g.clone()
+    };
+    let _narrow = narrow.offer(&a).unwrap();
+    assert_eq!(
+        bridge.install(&b, key, narrow, false).err().unwrap().kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert_eq!(observation.lock().unwrap().graph_generation, 0);
+    let offer = g.offer(&a).unwrap();
+    let pump = bridge.install(&b, key, g.clone(), false).unwrap();
+    let (_station, _audio) = offer.confirm().unwrap();
+    let next = grant(42);
+    let _busy = next.offer(&a).unwrap();
+    assert_eq!(
+        bridge
+            .install(&b, key, next.clone(), false)
+            .err()
+            .unwrap()
+            .kind(),
+        io::ErrorKind::ResourceBusy
+    );
+    assert_eq!(observation.lock().unwrap().graph_generation, 41);
+    assert!(!bridge.mute(key, next.endpoint, true));
+    assert!(bridge.mute(key, g.endpoint, true));
+    let old = routes.take().unwrap();
+    let running = tokio::spawn(pump.run());
+    assert!(old.admitted());
+    assert_eq!(bridge.inventory()[0].endpoint, Some(g.endpoint));
+    let snapshot = || serde_json::to_value(&bridge.inventory()[0]).unwrap();
+    {
+        let mut record = observation.lock().unwrap();
+        record.codec_input = Some(rptadv_endpoint_audio::status_meter::Measurement {
+            graph_generation: g.generation,
+            source_generation: 3,
+            measurement_epoch: 4,
+            monotonic_ms: 100,
+            end_sample: 960,
+            valid_samples: 960,
+            peak_dbfs: Some(-7.0),
+            quality: rptadv_endpoint_audio::status_meter::Quality::Valid,
+            signal_state: rptadv_endpoint_audio::status_meter::SignalState::Present,
+            ..Default::default()
+        });
+        assert!(
+            snapshot().get("observation").is_none(),
+            "inventory must not wait for a media callback"
+        );
+    }
+    let sample = &snapshot()["observation"];
+    assert_eq!(sample["graph_generation"], 41);
+    assert_eq!(sample["codec_input"]["signal_state"], "present");
+    assert_eq!(sample["codec_input"]["quality"], "valid");
+    assert_eq!(sample["codec_input"]["peak_dbfs"], -7.0);
+    assert!(sample["codec_input"]["monotonic_ms"].as_u64().unwrap() > 100);
+    observation.lock().unwrap().connection_generation += 1;
+    assert!(snapshot().get("observation").is_none());
+    observation.lock().unwrap().connection_generation -= 1;
+    let changed = Grant {
+        expires: g.expires + 100_000_000,
+        ..g.clone()
+    };
+    assert!(bridge.renew(key, &changed));
+    assert!(!bridge.renew(key, &changed));
+    for stale in [
+        g.clone(),
+        Grant {
+            worker: id(4),
+            ..next.clone()
+        },
+        Grant {
+            station: id(3),
+            ..next.clone()
+        },
+        Grant {
+            endpoint: g.endpoint,
+            ..next.clone()
+        },
+    ] {
+        let _wrong = stale.offer(&a).unwrap();
+        assert!(bridge.install(&b, key, stale, false).is_err());
+        assert!(old.admitted());
+    }
+    let offer = next.offer(&a).unwrap();
+    let _route = bridge.install(&b, key, next.clone(), true).unwrap();
+    let (_station2, _audio2) = offer.confirm().unwrap();
+    assert!(!old.admitted());
+    let current = routes.take().unwrap();
+    assert!(current.admitted());
+    assert_eq!(observation.lock().unwrap().graph_generation, 42);
+    assert_eq!(snapshot()["observation"]["graph_generation"], 42);
+    assert!(snapshot()["observation"]["codec_input"].is_null());
+    tokio::time::timeout(Duration::from_secs(1), running)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!closed.load(Ordering::Acquire));
+    assert!(!bridge.renew(
+        key,
+        &Grant {
+            expires: changed.expires + 1,
+            ..changed
+        }
+    ));
+    drop(routes);
+    assert!(bridge.inventory().is_empty());
+    assert!(!current.admitted());
+    let _next = bridge.attach(admission(binding(33, 2))).unwrap();
+    assert!(!bridge.reject(key));
+    assert!(bridge.reject(binding(33, 2).key));
+    assert!(bridge.inventory().is_empty());
+}
+
+#[test]
+fn an_admission_must_match_the_live_connection_and_transmit_keys() {
+    let bridge = Bridge::new(
+        id(1),
+        id(2),
+        live(77),
+        crate::transport::load_pcm_sdk().unwrap(),
+    );
+    let request = binding(33, 1);
+    let closed = admission(request.clone());
+    closed.closed.store(true, Ordering::Release);
+    assert!(matches!(bridge.attach(closed), Err(Fault::Gone)));
+    let stale = admission(request.clone());
+    stale.observation.lock().unwrap().connection_generation = 2;
+    assert!(matches!(bridge.attach(stale), Err(Fault::Forbidden)));
+    let mismatched = admission(request.clone());
+    mismatched.observation.lock().unwrap().transceive = true;
+    assert!(matches!(bridge.attach(mismatched), Err(Fault::Forbidden)));
+    let missing_keys = admission(Binding {
+        direction: Direction::Transceive,
+        ..request.clone()
+    });
+    missing_keys.observation.lock().unwrap().transceive = true;
+    assert!(matches!(bridge.attach(missing_keys), Err(Fault::Forbidden)));
+    assert!(bridge.inventory().is_empty());
+    let pending = admission(request.clone());
+    let closed = pending.closed.clone();
+    let _routes = bridge.attach(pending).unwrap();
+    bridge.refresh(Observed {
+        status_ready: false,
+        ..live(77)
+    });
+    assert!(closed.load(Ordering::Acquire));
+    assert!(bridge.admission(&request).is_none());
+    bridge.notice("station admission");
+}
+
+#[test]
+fn only_a_later_ice_generation_can_replace_a_closed_pending_admission() {
+    let bridge = Bridge::new(
+        id(1),
+        id(2),
+        live(77),
+        crate::transport::load_pcm_sdk().unwrap(),
+    );
+    let request = binding(33, 1);
+    let old = bridge.attach(admission(request.clone())).unwrap();
+    drop(old);
+    assert!(!bridge.reject(request.key));
+    assert!(matches!(
+        bridge.attach(admission(request)),
+        Err(Fault::Conflict)
+    ));
+    let next = bridge.attach(admission(binding(33, 2))).unwrap();
+    drop(next);
+    bridge.refresh(live(77));
+    assert!(bridge.state.lock().unwrap().routes.is_empty());
+}
+
+#[test]
+fn a_disconnected_media_receiver_releases_its_pending_route() {
+    let (tx, receiver) = mpsc::channel(1);
+    let row = Route {
+        request: admission(binding(33, 1)),
+        binding: id(23),
+        tx,
+        installed: None,
+    };
+    assert!(row.live());
+    drop(receiver);
+    assert!(!row.live());
+}
+
+#[test]
+fn closing_during_descriptor_setup_prevents_publication() {
+    let bridge = Bridge::new(
+        id(1),
+        id(2),
+        live(77),
+        crate::transport::load_pcm_sdk().unwrap(),
+    );
+    let request = binding(33, 1);
+    let pending = admission(request.clone());
+    let closed = pending.closed.clone();
+    let mut routes = bridge.attach(pending).unwrap();
+    let mut state = bridge.state.lock().unwrap();
+    let row = state.route(request.key).unwrap();
+    let slot = row.tx.clone().try_reserve_owned().unwrap();
+    let (a, b) = UnixStream::pair().unwrap();
+    let g = grant(41);
+    let _offer = g.offer(&a).unwrap();
+    let prepared = AudioRoute::accept(&b, g.clone(), request.direction, closed.clone()).unwrap();
+    closed.store(true, Ordering::Release);
+    assert_eq!(
+        row.finish_install(slot, g, false, prepared)
+            .err()
+            .unwrap()
+            .kind(),
+        io::ErrorKind::NotConnected
+    );
+    assert!(row.installed.is_none());
+    assert_eq!(row.request.observation.lock().unwrap().graph_generation, 0);
+    assert!(routes.take().is_none());
+}
+
+#[test]
+fn pending_routes_expire_and_station_loss_revokes_the_attachment() {
+    let bridge = Bridge::new(
+        id(1),
+        id(2),
+        live(77),
+        crate::transport::load_pcm_sdk().unwrap(),
+    );
+    let request = binding(33, 1);
+    let mut expired = admission(request.clone());
+    expired.until = Instant::now();
+    assert!(bridge.attach(expired).is_err());
+    let pending = admission(request.clone());
+    let closed = pending.closed.clone();
+    let token = bridge.admission(&request).unwrap();
+    let _route = bridge.attach(pending).unwrap();
+    drop(bridge);
+    assert!(closed.load(Ordering::Acquire));
+    assert!(token.load(Ordering::Acquire));
+}

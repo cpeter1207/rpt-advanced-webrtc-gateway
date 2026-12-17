@@ -1,0 +1,18 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: rpt-advanced-webrtc-gateway
+Source: https://github.com/cpeter1207/rpt-advanced-webrtc-gateway
+
+Files: *
+Copyright: 2026 Chris Peterson and rpt_advanced contributors
+License: GPL-2.0-or-later
+ This program is free software; you can redistribute it and/or modify it under
+ the terms of the GNU General Public License version 2, or (at your
+ option) any later version.
+ .
+ On Debian systems, the complete text is in /usr/share/common-licenses/GPL-2.
+
+Files: rust/third_party/turn-client-rustls/*
+Comment: Compiled from the separately pinned RPT Advanced Cargo Git source.
+Copyright: Matthew Waters and turn-client-rustls contributors
+License: Apache-2.0
+ The complete text on Debian systems is in /usr/share/common-licenses/Apache-2.0.

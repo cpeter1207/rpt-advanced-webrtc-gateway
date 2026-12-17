@@ -743,6 +743,47 @@ fn restart_ignores_control_opus_and_sender_reports_selected_on_the_retired_trans
     }
 }
 
+#[test]
+fn transport_is_inactive_after_the_last_station_owner_is_dropped() {
+    let now = Instant::now();
+    let until = now + SETUP_LIFETIME;
+    let key = session_key();
+    let station: Arc<dyn Station> = Arc::new(TrialStation::default());
+    let (_, _, offer, _) = audio_offer(webrtc::transport(now), webrtc::Direction::SendRecv, None);
+    let (_, authorization) = watch::channel(Authorization {
+        until,
+        ice_generation: key.ice_generation,
+    });
+    let opus = Arc::new(test_provider());
+    let (_, observation) = test_playout(&opus);
+    let start = Start {
+        key,
+        station: Arc::downgrade(&station),
+        station_generation: 42,
+        revoked: Arc::default(),
+        revision: "fixture".into(),
+        listen_address: "127.0.0.1".parse().unwrap(),
+        turn: None,
+        opus,
+        direction: Direction::Transceive,
+        jitter: None,
+        authorization,
+        binding: Id::from_u128(42),
+        epochs: Arc::default(),
+        observation,
+        commands: mpsc::channel(1).1,
+        receipts: mpsc::channel(1).0,
+        closed: Arc::default(),
+        media_closed: Arc::default(),
+        progress: Arc::default(),
+        restart_basis: IceRestartBasis::from_offer(&offer).unwrap(),
+    };
+
+    assert!(start.active_at(now, until));
+    drop(station);
+    assert!(!start.active_at(now, until));
+}
+
 /// Reuse the points at which the controller tests paused the owner before
 /// or after blocking station admission and while an audio tick was selected.
 #[test]

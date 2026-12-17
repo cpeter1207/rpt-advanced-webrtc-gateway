@@ -1,0 +1,64 @@
+name: Required quality
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  static:
+    name: Platform-independent checks
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build --pull -t rtc-quality:local -f containers/quality.Dockerfile containers
+      - env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          if test "$EVENT" = push; then set -- lint static-analysis; else set -- quality; fi
+          docker run --rm --env RPTADV_QUALITY_IMAGE=rtc-quality:local \
+            --volume "$GITHUB_WORKSPACE:/workspace" --workdir /workspace rtc-quality:local make -j2 "$@"
+  platforms:
+    if: github.event_name != 'push'
+    needs: static
+    name: Debian 13 ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      RTC_ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build --pull -t rtc-quality:local -f containers/quality.Dockerfile containers
+      - name: Prefetch locked Cargo sources and verify signed native SDK
+        run: sh tools/native-platform.sh prepare "$RTC_ARCH" rtc-quality:local "$RUNNER_TEMP/rtc-cargo"
+      - name: Run native tests, strict evidence and package acceptance offline
+        run: sh tools/native-platform.sh verify "$RTC_ARCH" rtc-quality:local "$RUNNER_TEMP/rtc-cargo"
+      - if: always() && matrix.arch == 'amd64'
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage-debian13-amd64
+          path: build/coverage
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rtc-packages-debian13-${{ matrix.arch }}
+          path: build/debian-source/*.deb
+          if-no-files-found: error
+  required:
+    name: quality / Required quality gate
+    if: always() && github.event_name != 'push'
+    needs: [static, platforms]
+    runs-on: ubuntu-24.04
+    env:
+      STATIC: ${{ needs.static.result }}
+      NATIVE: ${{ needs.platforms.result }}
+    steps:
+      - run: test "$STATIC" = success && test "$NATIVE" = success

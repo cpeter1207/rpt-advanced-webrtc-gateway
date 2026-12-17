@@ -1,7 +1,7 @@
 //! Bounded native station spans handed to the WebRTC codec and RTP owner.
 
 use super::*;
-use rptadv_endpoint_audio::status_meter::{Measurement, Reader, Span, Tap};
+use rptadv_endpoint_audio::status_meter::{Measurement, Quality, Reader, Span, Tap};
 use rptadv_endpoint_audio::{AudioSpan, PeakGuard};
 use webrtc::{
     RtpWrite, SeqNo, Ssrc,
@@ -261,6 +261,8 @@ impl Playout {
                 .checked_add(1)
                 .ok_or(())?;
             self.clear_observation();
+            // A rolling encoder meter cannot span two RTP anchors.
+            self.meter.invalidate(Quality::Unavailable);
             let first = *self.first_native_sample.get_or_insert(span.source_start);
             let relative = span.source_start.checked_sub(first).ok_or(())?;
             let rtp_start = self

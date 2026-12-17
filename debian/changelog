@@ -1,3 +1,9 @@
+rpt-advanced-webrtc-gateway (0.1.0~alpha2-1) trixie; urgency=medium
+
+  * Keep encoder telemetry windows within the current RTP anchor epoch.
+
+ -- Chris Peterson <cpeter1207@users.noreply.github.com>  Thu, 17 Dec 2026 22:19:25 +0000
+
 rpt-advanced-webrtc-gateway (0.1.0~alpha1-1) trixie; urgency=medium
 
   * Stage the browser audio gateway and disabled socket.

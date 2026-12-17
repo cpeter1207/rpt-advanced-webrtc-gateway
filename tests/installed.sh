@@ -8,9 +8,11 @@ unit=$root/usr/lib/systemd/system/$name
 test -x "$root/usr/libexec/$name"
 test -f "$unit.socket"
 test -f "$unit@.service"
-grep -Fx "ExecStart=/usr/libexec/$name rpt-advanced \$RPTADV_WEBRTC_BIND \$RPTADV_WEBRTC_TURN_ID" "$unit@.service"
+grep -Fx "ExecStart=/usr/libexec/$name rpt-advanced" "$unit@.service"
 grep -Fx "Environment=LD_LIBRARY_PATH=/usr/lib/$multiarch/rpt_advanced" "$unit@.service"
-grep -Fx "Environment=RPTADV_WEBRTC_BIND=127.0.0.1" "$unit@.service"
+test "$(grep -Ec "^ImportCredential=" "$unit@.service")" -eq 1
+grep -Fx "ImportCredential=rpt-advanced.turn.*" "$unit@.service"
+if grep -Eq "^Environment=RPTADV_WEBRTC_|^LoadCredential(Encrypted)?=" "$unit@.service"; then exit 1; fi
 grep -Fx 'StandardInput=socket' "$unit@.service"
 grep -Fx 'Type=notify' "$unit@.service"
 grep -Fx 'NotifyAccess=main' "$unit@.service"

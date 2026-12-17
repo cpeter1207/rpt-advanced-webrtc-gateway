@@ -44,7 +44,10 @@ export RPTADV_TEST_WEBRTC_OPUS ?= /usr/lib/$(MULTIARCH)/librptadv_codec_opus.so.
 export LD_LIBRARY_PATH := $(RPT_ADVANCED_LIBDIR)$(if $(LD_LIBRARY_PATH),:$(LD_LIBRARY_PATH))
 endif
 
-.PHONY: all quality lint static-analysis docs test test-turn coverage coverage-generate install install-check platform-verify debian-package-check dist clean
+.PHONY: all quality lint static-analysis docs test test-turn coverage coverage-generate install install-check platform-verify debian-package-check dist clean prepare-native
+prepare-native: $(SDK_STAMP)
+	cargo fetch --locked --target "$$(rustc -vV | sed -n "s/^host: //p")"
+
 all: $(SDK_STAMP)
 	cargo build --locked --release -p $(PACKAGE)
 

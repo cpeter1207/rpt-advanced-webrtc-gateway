@@ -247,12 +247,16 @@ def run_coturn(turnserver, test, *, tcp_peer):
             )
 
 
-def require_loopback():
+def loopback_only():
     interfaces = {
         line.split(":", 1)[0].strip()
         for line in Path("/proc/net/dev").read_text().splitlines()[2:]
     }
-    if interfaces != {"lo"}:
+    return interfaces == {"lo"}
+
+
+def require_loopback():
+    if not loopback_only():
         raise RuntimeError("refusing to start coturn outside a loopback-only namespace")
     link = subprocess.run(
         ["ip", "-j", "link", "show", "dev", "lo"], capture_output=True, check=True
@@ -311,6 +315,9 @@ def main():
         raise SystemExit(f"usage: {sys.argv[0]} /path/to/turnserver")
     turnserver = str(Path(sys.argv[1]).resolve(strict=True))
     test = relay_binary()
+    if loopback_only():
+        inside(turnserver, test)
+        return
     subprocess.run(
         [
             "unshare",

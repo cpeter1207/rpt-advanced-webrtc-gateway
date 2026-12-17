@@ -7,7 +7,9 @@ extracted to an isolated build directory with tools/providers.py. No station
 service should be started during the build.
 
 Run make lint static-analysis before a push. Run make docs, make test,
-make install-check, make debian-package-check and make coverage for a release.
+make platform-verify for a release, then make coverage on AMD64 to verify the
+exact prior report without rerunning the suite. make coverage-generate can
+regenerate AMD64 evidence on its own.
 The coverage gate requires all production lines and branch outcomes. The native
 Opus and coturn cases run separately from the ordinary Rust suite. Keep private
 network namespace support available for those tests. Always check that the

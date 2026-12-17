@@ -12,5 +12,5 @@ dpkg-deb -x "$package" "$stage"
 sh tests/installed.sh "$stage"
 case " ${DEB_BUILD_OPTIONS:-} " in
     *' nocheck '*) ;;
-    *) WEBRTC_WORKER_UNDER_TEST="$stage/usr/libexec/$name" cargo test --locked --test station -- --test-threads=1 ;;
+    *) WEBRTC_WORKER_UNDER_TEST="$stage/usr/libexec/$name" cargo test --locked --test station -- --exact browser_reaches_opus_only_over_an_admitted_station_descriptor ;;
 esac

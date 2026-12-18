@@ -826,9 +826,10 @@ async fn playout_meter_waits_for_current_graph_and_source_samples() {
     let mut cursor = 96_000;
     let mut previous_epoch = None;
 
-    // Switch the graph first, then the clock's source while keeping that graph.
-    for (run, generation) in [4, 5, 5].into_iter().enumerate() {
-        if run == 2 {
+    // First switch only the RTP run, with consecutive PCM on the same
+    // graph and source. Then switch the graph and finally the source clock.
+    for (run, (generation, burst)) in [(4, 1), (4, 2), (5, 2), (5, 2)].into_iter().enumerate() {
+        if run == 3 {
             clock.restart();
         }
         let start = cursor;
@@ -836,7 +837,7 @@ async fn playout_meter_waits_for_current_graph_and_source_samples() {
         for packet in 0..3 {
             let span = AudioSpan {
                 generation,
-                burst: 1,
+                burst,
                 source_start: cursor,
                 stream: clock.stream(),
                 born_ns: Some(clock.now_ns()),
@@ -854,6 +855,7 @@ async fn playout_meter_waits_for_current_graph_and_source_samples() {
         assert_eq!(reading.graph_generation, generation);
         assert_eq!(reading.source_generation, clock.stream());
         assert_eq!(reading.end_sample, start + 2_400);
+        assert_eq!(reading.valid_samples, 2_400);
         if let Some(epoch) = previous_epoch {
             assert!(reading.measurement_epoch > epoch);
         }

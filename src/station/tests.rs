@@ -112,6 +112,52 @@ fn release_requires_the_same_identifiable_station_process() {
 }
 
 #[tokio::test]
+async fn release_socket_must_come_from_the_control_process() {
+    use std::os::fd::OwnedFd;
+    use std::process::Command;
+
+    const CHILD: &str = "RPTADV_TEST_RELEASE_CHILD";
+    const CASE: &str = "station::tests::release_socket_must_come_from_the_control_process";
+    let sdk = crate::transport::load_pcm_sdk().unwrap();
+    let sideband = sdk.require_release_sideband().unwrap();
+    if std::env::var_os(CHILD).is_some() {
+        // Only the control socket was inherited. This pair belongs to the child.
+        let (_peer, release) = UnixStream::pair().unwrap();
+        sideband
+            .offer(io::stdin().as_fd(), release.as_fd())
+            .unwrap();
+        return;
+    }
+
+    let bridge = Bridge::new(id(1), id(2), live(77), sdk);
+    let (control, sender) = tokio::net::UnixStream::pair().unwrap();
+    let sender = sender.into_std().unwrap();
+    assert!(
+        Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", CASE])
+            .env(CHILD, "1")
+            .stdin(OwnedFd::from(sender.try_clone().unwrap()))
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(
+        bridge.take_release(&control).unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+
+    // The rejected marker was consumed. A pair from the original process works.
+    let (_peer, release) = UnixStream::pair().unwrap();
+    sideband.offer(sender.as_fd(), release.as_fd()).unwrap();
+    let accepted = bridge.take_release(&control).unwrap();
+    let expected = control.peer_cred().unwrap();
+    let actual = accepted.peer_cred().unwrap();
+    assert_eq!(expected.pid(), Some(std::process::id() as i32));
+    assert_eq!(actual.uid(), expected.uid());
+    assert_eq!(actual.pid(), expected.pid());
+}
+
+#[tokio::test]
 async fn only_transceivers_require_a_release_stream() {
     use rptadv_endpoint_audio::receive_status::ReceiveStatus;
     for direction in [Direction::ReceiveOnly, Direction::Transceive] {

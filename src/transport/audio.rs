@@ -198,7 +198,12 @@ impl Drop for Pipe {
 
 impl Pipe {
     async fn pump(&mut self) {
-        self.pump_from(ScheduledReceive::receive).await;
+        self.pump_from(
+            ScheduledReceive::receive,
+            #[cfg(test)]
+            Audio::publish_received,
+        )
+        .await;
     }
 
     async fn pump_from(
@@ -207,7 +212,10 @@ impl Pipe {
             &'a mut ScheduledReceive,
             u64,
         ) -> io::Result<Option<(NonZeroU64, Span<'a>)>>,
+        #[cfg(test)] mut publish: impl FnMut(&mut Audio, u64, u64, u64, u64, &[f32]) -> io::Result<bool>,
     ) {
+        #[cfg(not(test))]
+        let publish = Audio::publish_received;
         let mut interval = interval(Duration::from_millis(1));
         interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
@@ -327,10 +335,7 @@ impl Pipe {
             let Some(end) = position.checked_add(read.frames as u64) else {
                 return;
             };
-            match self
-                .up
-                .publish_received(now, position, expires, original_rx_ns, pcm)
-            {
+            match publish(&mut self.up, now, position, expires, original_rx_ns, pcm) {
                 Ok(true) => {
                     self.pcm_floor = self.pcm_floor.max(end);
                     self.signal(now, expires);

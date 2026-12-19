@@ -235,12 +235,21 @@ async fn lease_traffic_alone_cannot_keep_a_silent_source_alive() {
     let start = Instant::now();
     stream.start(start);
     stream.permit(1, FIRST + 4 * FRAMES, start);
+    // Two originals arrive out of order before playout. The late predecessor
+    // can fill the jitter queue, but only advancing RTP can extend the talk.
     let received = start + Duration::from_millis(10);
     stream.deliver(
-        FIRST + FRAMES,
+        FIRST + 2 * FRAMES,
         received,
         received + Duration::from_millis(12),
     );
+    let reordered = received + Duration::from_millis(13);
+    let earlier = FIRST + FRAMES;
+    stream.deliver(earlier, reordered, reordered);
+    assert_eq!(stream.receiver.received.get(&earlier), Some(&reordered));
+    let talk = stream.receiver.talk.as_ref().unwrap();
+    assert_eq!(talk.admitted_end, Some(FIRST + 3 * FRAMES));
+    assert_eq!(talk.last_original, Some(received));
     stream.tick(start + Duration::from_millis(80));
     assert!(stream.endpoint.ingress.radio_keyed());
     let grant = Coordinate(stream.receiver.talk.as_ref().unwrap().id);
@@ -292,6 +301,11 @@ async fn a_live_lease_can_resume_after_a_real_gap_without_replaying_silence() {
     let arrival = start + Duration::from_millis(360);
     let next = FIRST + 19 * FRAMES;
     stream.deliver(next, arrival, arrival);
+    // A fresh arrival from just before the resumed position is still too late.
+    let predecessor = next - FRAMES;
+    stream.deliver(predecessor, arrival, arrival);
+    assert!(!stream.receiver.received.contains_key(&predecessor));
+    assert_eq!(stream.receiver.received.get(&next), Some(&arrival));
     for ms in (0..=56).step_by(4) {
         stream.tick(arrival + Duration::from_millis(ms));
     }

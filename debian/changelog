@@ -1,3 +1,11 @@
+rpt-advanced-webrtc-gateway (0.1.0~alpha3-1) UNRELEASED; urgency=medium
+
+  * Preserve the original receive time across the station PCM boundary.
+  * Separate short sample gaps from explicit key release and silent loss.
+  * Require the matching timed PCM and ordered release interfaces.
+
+ -- RPT Advanced Release Automation <cpeter1207@users.noreply.github.com>  Sat, 19 Dec 2026 18:04:00 +0000
+
 rpt-advanced-webrtc-gateway (0.1.0~alpha2-1) trixie; urgency=medium
 
   * Keep encoder telemetry windows within the current RTP anchor epoch.

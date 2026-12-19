@@ -13,11 +13,21 @@ use webrtc::{
 
 pub(super) const MAX_RTP_PAYLOAD: usize = 65_527;
 const KEY_LIFETIME: Duration = Duration::from_millis(TIMING_LIFETIME_MS as u64);
+const SILENCE_TIMEOUT: Duration = Duration::from_secs(1);
 const INITIAL_KEY_WAIT: Duration = Duration::from_millis(500);
 const MAX_MEDIA_AGE: Duration = Duration::from_millis(200);
 const MAX_RTP_GAP: u64 = CLOCK_HZ as u64 / 5;
 const RTP_OBSERVATION_INTERVAL: Duration = Duration::from_millis(250);
 const FRAME_ORIGINS: usize = 48;
+
+// Both clocks must show a pause, within the existing media-age tolerance.
+fn short_loss(gap: u64, elapsed: Duration) -> bool {
+    let tolerated =
+        elapsed.saturating_add(MAX_MEDIA_AGE).as_nanos() * u128::from(CLOCK_HZ) / 1_000_000_000;
+    (MAX_RTP_GAP..u64::from(CLOCK_HZ)).contains(&gap)
+        && elapsed >= MAX_MEDIA_AGE
+        && u128::from(gap) <= tolerated
+}
 
 pub(super) struct Receiver {
     clock: Instant,
@@ -46,12 +56,28 @@ struct Talk {
     id: u64,
     input: Arc<ingress::Gate>,
     start_deadline: Instant,
+    last_original: Option<Instant>,
     observed: bool,
     watermark: Option<u64>,
     gate: ReceiveGate,
+    sample_open: bool,
+    admitted_end: Option<u64>,
+    resume_floor: Option<u64>,
+    fresh_after: Option<Instant>,
     reference: Option<Reference>,
     next_rtp: Option<u64>,
     last_observation: Option<ReportedRtp>,
+}
+
+impl Talk {
+    fn silence_deadline(&self) -> Instant {
+        // Timing traffic alone cannot keep a silent source authorized. Until
+        // both observation and permission exist the startup deadline stands.
+        match (self.last_original, self.gate.silence_deadline()) {
+            (Some(received), Some(lease_limit)) => lease_limit.min(received + SILENCE_TIMEOUT),
+            _ => self.start_deadline,
+        }
+    }
 }
 
 struct ReportedRtp {
@@ -136,8 +162,6 @@ impl Receiver {
 
     fn reset(&mut self) -> Result<(), ()> {
         self.talk = None;
-        self.waiting = None;
-        self.received.clear();
         self.reports = SenderReports::default();
         self.source = None;
         {
@@ -149,6 +173,12 @@ impl Receiver {
             view.decoded = None;
             view.receiver_quality.clear();
         }
+        self.flush_samples()
+    }
+
+    fn flush_samples(&mut self) -> Result<(), ()> {
+        self.waiting = None;
+        self.received.clear();
         self.jitter.reset().map_err(|_| ())?;
         self.decoder.reset().map_err(|_| ())
     }
@@ -161,9 +191,16 @@ impl Receiver {
     }
 
     pub(super) fn deadline(&self) -> Option<Instant> {
-        self.talk
-            .as_ref()
-            .map(|talk| talk.gate.deadline().unwrap_or(talk.start_deadline))
+        self.talk.as_ref().map(|talk| {
+            let silence = talk.silence_deadline();
+            if talk.sample_open {
+                talk.gate
+                    .deadline()
+                    .map_or(silence, |sample| sample.min(silence))
+            } else {
+                silence
+            }
+        })
     }
 
     pub(super) fn expire(&mut self, now: Instant, endpoint: &Endpoint) -> Result<(), ()> {
@@ -177,10 +214,25 @@ impl Receiver {
             }
             talk.input = endpoint.ingress.gate.clone();
         }
-        if self.deadline().is_some_and(|deadline| {
-            now >= deadline || !endpoint.admitted() || endpoint.ingress.rx_muted()
-        }) {
-            self.release(endpoint)?;
+        let Some(talk) = &mut self.talk else {
+            return Ok(());
+        };
+        let silence = talk.silence_deadline();
+        if now >= silence || !endpoint.admitted() || endpoint.ingress.rx_muted() {
+            return self.release(endpoint);
+        }
+        if talk.sample_open && talk.gate.deadline().is_some_and(|sample| now >= sample) {
+            talk.sample_open = false;
+            talk.resume_floor = talk
+                .resume_floor
+                .max(talk.admitted_end)
+                .max(self.last_timestamp_end);
+            self.last_timestamp_end = self.last_timestamp_end.max(talk.resume_floor);
+            talk.next_rtp = None;
+            endpoint.ingress.suspend_samples();
+            self.keys
+                .observe(endpoint.clock.now_ns() / 1_000_000, false);
+            self.flush_samples()?;
         }
         Ok(())
     }
@@ -218,9 +270,19 @@ impl Receiver {
                         id: grant,
                         input: endpoint.ingress.gate.clone(),
                         start_deadline: now + INITIAL_KEY_WAIT,
+                        last_original: None,
                         observed: matches!(request, Control::RequestObservedTalk { .. }),
                         watermark: None,
-                        gate: ReceiveGate::new(grant, grant, KEY_LIFETIME),
+                        gate: ReceiveGate::new_resumable(
+                            grant,
+                            grant,
+                            KEY_LIFETIME,
+                            SILENCE_TIMEOUT,
+                        ),
+                        sample_open: false,
+                        admitted_end: None,
+                        resume_floor: None,
+                        fresh_after: None,
                         reference: None,
                         next_rtp: None,
                         last_observation: None,
@@ -286,7 +348,12 @@ impl Receiver {
             && let Some(lease) = message.with_local_expiry(now + KEY_LIFETIME)
         {
             let deadline = endpoint.clock.at_ns(lease.expires_at);
+            let resuming = !talk.sample_open && talk.gate.deadline().is_some();
             if talk.gate.update(now, lease) {
+                if resuming {
+                    talk.fresh_after = Some(now);
+                }
+                talk.sample_open = true;
                 endpoint.ingress.set_deadline(deadline);
             }
         }
@@ -371,7 +438,12 @@ impl Receiver {
         {
             return self.release(endpoint);
         }
-        if talk.watermark.is_some_and(|cut| start < cut) {
+        if talk.watermark.is_some_and(|cut| start < cut)
+            || talk.resume_floor.is_some_and(|cut| start < cut)
+            || talk
+                .fresh_after
+                .is_some_and(|fresh| packet.timestamp < fresh)
+        {
             return Ok(());
         }
         let first_observation = talk.reference.is_none();
@@ -417,6 +489,7 @@ impl Receiver {
                 if first_observation {
                     talk.reference = Some(reference);
                     talk.watermark = Some(end);
+                    talk.last_original = Some(packet.timestamp);
                 }
             }
             if first_observation {
@@ -443,6 +516,19 @@ impl Receiver {
         if !talk.gate.permits(now, possible) {
             return Ok(());
         }
+        if let (Some(next), Some(previous)) = (talk.next_rtp, talk.last_original) {
+            let gap = start.saturating_sub(next);
+            let elapsed = packet.timestamp.saturating_duration_since(previous);
+            // A timing channel can stay healthy while audio is lost. Reset stale
+            // playout only for a real pause consistent with the RTP clock. An
+            // abrupt timestamp jump still takes the discontinuity path below.
+            if short_loss(gap, elapsed) {
+                talk.next_rtp = None;
+                talk.resume_floor = Some(start);
+                talk.fresh_after = Some(packet.timestamp);
+                self.flush_samples()?;
+            }
+        }
         if self.source.is_none_or(|(_, previous)| start > previous) {
             self.source = Some((packet.header.ssrc, start));
         }
@@ -456,6 +542,11 @@ impl Receiver {
             == Admission::Accepted
         {
             self.received.insert(start, packet.timestamp);
+            let talk = self.talk.as_mut().ok_or(())?;
+            if talk.admitted_end.is_none_or(|previous| end > previous) {
+                talk.admitted_end = Some(end);
+                talk.last_original = talk.last_original.max(Some(packet.timestamp));
+            }
         }
         Ok(())
     }

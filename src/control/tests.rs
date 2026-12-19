@@ -169,6 +169,7 @@ fn grant_value(g: &crate::control::Grant) -> Value {
 
 async fn pending_install(
     wait: Duration,
+    release: bool,
 ) -> (
     Control,
     thread::JoinHandle<io::Result<()>>,
@@ -197,15 +198,17 @@ async fn pending_install(
         expires: crate::test_pcm::now_ns() + 4_000_000_000,
     };
     sleep(wait).await;
-    ch.send(&json!({"install":{"key":key,"grant":grant_value(&grant),"muted":false}}))
-        .await
-        .unwrap();
+    ch.send(
+        &json!({"install":{"key":key,"grant":grant_value(&grant),"muted":false,"release":release}}),
+    )
+    .await
+    .unwrap();
     (ch, worker, grant)
 }
 
 #[tokio::test]
 async fn descriptor_wait_cannot_restart_the_exchange_budget() {
-    let (mut ch, worker, _grant) = pending_install(Duration::from_millis(1200)).await;
+    let (mut ch, worker, _grant) = pending_install(Duration::from_millis(1200), false).await;
     // No marker yet. An independent descriptor timeout would give this
     // connection 3.2 seconds even though the station has stopped.
     let closed = timeout(Duration::from_millis(1500), ch.receive()).await;
@@ -250,7 +253,15 @@ async fn a_stalled_reply_cannot_restart_the_exchange_budget() {
 
 #[tokio::test]
 async fn late_descriptor_is_consumed_before_next_frame() {
-    let (mut ch, worker, grant) = pending_install(Duration::ZERO).await;
+    use std::os::fd::AsFd;
+    let (mut ch, worker, grant) = pending_install(Duration::ZERO, true).await;
+    let (_peer, release) = UnixStream::pair().unwrap();
+    crate::transport::load_pcm_sdk()
+        .unwrap()
+        .require_release_sideband()
+        .unwrap()
+        .offer(ch.as_ref().as_fd(), release.as_fd())
+        .unwrap();
     let _pending = grant.offer(ch.as_ref()).unwrap();
     assert_eq!(ch.receive().await.unwrap(), json!({"fault":"gone"}));
     let key = WorkKey {

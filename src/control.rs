@@ -142,6 +142,8 @@ enum Op<'a> {
         key: WorkKey,
         grant: Grant,
         muted: bool,
+        #[serde(default)]
+        release: bool,
     },
     Extend {
         key: WorkKey,
@@ -224,7 +226,7 @@ struct Client {
 // channel. All other operations finish with an ordinary framed reply.
 enum Dispatch<'a> {
     Reply(Reply<'a>),
-    Install(WorkKey, Grant, bool),
+    Install(WorkKey, Grant, bool, bool),
 }
 
 fn candidates<'a>(
@@ -342,7 +344,12 @@ impl Client {
                 return Ok(ok);
             }
             Op::Routes {} => return Ok(Dispatch::Reply(Reply::Routes(self.bridge.inventory()))),
-            Op::Install { key, grant, muted } => return Ok(Dispatch::Install(key, grant, muted)),
+            Op::Install {
+                key,
+                grant,
+                muted,
+                release,
+            } => return Ok(Dispatch::Install(key, grant, muted, release)),
             Op::Extend { key, grant } => {
                 return self
                     .bridge
@@ -414,8 +421,23 @@ impl Client {
             let reply = match self.dispatch(op) {
                 Ok(Dispatch::Reply(reply)) => reply,
                 Err(fault) => Reply::Fault(fault),
-                Ok(Dispatch::Install(key, grant, muted)) => {
+                Ok(Dispatch::Install(key, grant, muted, release)) => {
                     let socket = channel.as_ref();
+                    let mut release = if release {
+                        let bridge = Arc::clone(&self.bridge);
+                        Some(
+                            self.wait(
+                                &mut poll,
+                                deadline,
+                                socket.async_io(tokio::io::Interest::READABLE, || {
+                                    bridge.take_release(socket)
+                                }),
+                            )
+                            .await?,
+                        )
+                    } else {
+                        None
+                    };
                     // A late but fully received descriptor only fails its own attachment.
                     let bridge = Arc::clone(&self.bridge);
                     let installed = self
@@ -423,7 +445,7 @@ impl Client {
                             &mut poll,
                             deadline,
                             socket.async_io(tokio::io::Interest::READABLE, || {
-                                bridge.install(socket, key, grant.clone(), muted)
+                                bridge.install(socket, key, grant.clone(), muted, &mut release)
                             }),
                         )
                         .await;

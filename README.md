@@ -42,11 +42,24 @@ only the corresponding browser and port.
 ## Media and recovery
 
 A negotiated track waits for station admission. The station sends a bounded
-control frame followed by one SCM_RIGHTS marker on that same connection. Each
-connected Unix sequenced-packet descriptor carries one independent 48 kHz mono
-route. Station egress uses scheduled blocks with original sample positions.
-Browser ingress uses bounded PCM and separate key events. Muting or losing
-authority discards buffered input. A graph replacement invalidates the previous
+install frame followed by SCM_RIGHTS markers on the same connection. A
+receive-only route takes one sequenced-packet descriptor for 48 kHz mono PCM.
+A transceiver requires `release: true` and takes a Unix release stream before
+the PCM descriptor. The release peer must match the control peer's UID and PID.
+Both transfers share the original control deadline.
+
+Station egress uses scheduled blocks with original sample positions.
+Browser ingress uses bounded PCM and separate key events. The first RTP
+observation must precede the 500 ms startup deadline. A 100 ms sample lease
+can lapse during packet loss. The gateway discards expired samples and waits
+for fresh authorization within the one-second silence limit. Renewing a lease
+alone cannot keep a silent talk open. Original packet arrival times travel with
+PCM so a delayed dispatch cannot extend the watchdog.
+
+Explicit release and mute close admission. The gateway reports the release
+serial, last key token and exclusive PCM end on the release stream. The
+station drains audio it already accepted before unkeying. A disconnected
+stream retires the attachment. A graph replacement invalidates the previous
 endpoint before publishing the successor. The worker acknowledges Ready only
 after the admitted endpoint reaches the transport.
 

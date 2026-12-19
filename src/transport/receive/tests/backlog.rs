@@ -113,6 +113,151 @@ impl Stream {
 }
 
 #[tokio::test]
+async fn the_first_rtp_observation_must_precede_grant_expiry_and_cannot_key_audio() {
+    // Distinguish browser startup from dispatch delay using the same Opus unit.
+    // A first observation is only an anchor. It cannot renew or key the session.
+    for (arrival_ms, dispatch_ms, observed) in [
+        (100, 112, true),
+        (499, 499, true),
+        (499, 500, false),
+        (500, 500, false),
+        (1084, 1096, false),
+    ] {
+        let mut stream = Stream::open().await;
+        let start = Instant::now();
+        stream.request(start);
+        let dispatch = start + Duration::from_millis(dispatch_ms);
+        stream.deliver(FIRST, start + Duration::from_millis(arrival_ms), dispatch);
+        if observed {
+            assert_eq!(stream.observation(), (FIRST + FRAMES, dispatch));
+            assert_eq!(
+                stream.receiver.deadline(),
+                Some(start + Duration::from_millis(500))
+            );
+        } else {
+            assert!(stream.receiver.talk.is_none());
+        }
+        assert!(stream.receiver.received.is_empty());
+        assert_eq!(stream.endpoint.ingress.write(&[0.5], 1, 0, 0), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_short_gap_preserves_the_grant_but_silent_loss_rejects_late_renewal() {
+    let mut stream = Stream::open().await;
+    let start = Instant::now();
+    stream.start(start);
+    stream.permit(1, FIRST + 4 * FRAMES, start);
+    let grant = Coordinate(stream.receiver.talk.as_ref().unwrap().id);
+    let quiet = start + Duration::from_millis(350);
+    stream.tick(quiet);
+    assert_eq!(stream.endpoint.ingress.write(&[0.5], 1, 0, 0), 0);
+    stream.permit(2, FIRST + 6 * FRAMES, quiet);
+    // A callback arriving late from before the restart cannot revive old audio.
+    stream.deliver(FIRST + FRAMES, quiet - Duration::from_millis(1), quiet);
+    assert!(stream.receiver.received.is_empty());
+    stream.deliver(FIRST + 2 * FRAMES, quiet, quiet);
+    assert!(!stream.receiver.received.is_empty());
+    let lost = quiet + Duration::from_secs(1);
+    stream.tick(lost);
+    let lease = Lease {
+        grant,
+        epoch: grant,
+        sequence: Coordinate(3),
+        start: Coordinate(FIRST + 3 * FRAMES),
+        end: Coordinate(FIRST + 8 * FRAMES),
+    };
+    stream
+        .receiver
+        .timing(&lease.encode().unwrap(), &stream.endpoint, lost)
+        .unwrap();
+    assert!(stream.receiver.talk.is_none());
+    assert!(stream.receiver.received.is_empty());
+    assert_eq!(stream.endpoint.ingress.write(&[0.5], 1, 0, 0), 0);
+}
+
+#[tokio::test]
+async fn lease_traffic_alone_cannot_keep_a_silent_source_alive() {
+    let mut stream = Stream::open().await;
+    let start = Instant::now();
+    stream.start(start);
+    stream.permit(1, FIRST + 4 * FRAMES, start);
+    let received = start + Duration::from_millis(10);
+    stream.deliver(
+        FIRST + FRAMES,
+        received,
+        received + Duration::from_millis(12),
+    );
+    stream.tick(start + Duration::from_millis(80));
+    assert!(stream.endpoint.ingress.radio_keyed());
+    let grant = Coordinate(stream.receiver.talk.as_ref().unwrap().id);
+    let end = FIRST + FRAMES + u64::from(CLOCK_HZ);
+    for step in 1..=12 {
+        let now = start + Duration::from_millis(80 * step);
+        let lease = Lease {
+            grant,
+            epoch: grant,
+            sequence: Coordinate(step + 1),
+            start: Coordinate(FIRST + FRAMES),
+            end: Coordinate(end),
+        };
+        stream
+            .receiver
+            .timing(&lease.encode().unwrap(), &stream.endpoint, now)
+            .unwrap();
+        stream.tick(now);
+    }
+    let stop = received + SILENCE_TIMEOUT;
+    assert_eq!(stream.receiver.deadline(), Some(stop));
+    stream.tick(stop);
+    stream.deliver(end - FRAMES, stop, stop);
+    assert!(stream.receiver.talk.is_none());
+    assert!(stream.receiver.received.is_empty());
+    assert!(!stream.endpoint.ingress.radio_keyed());
+}
+
+#[tokio::test]
+async fn a_live_lease_can_resume_after_a_real_gap_without_replaying_silence() {
+    let mut stream = Stream::open().await;
+    let (input, mut audio) = Ingress::open(4 * FRAMES as usize, 8);
+    stream.endpoint.ingress = input;
+    let start = Instant::now();
+    stream.start(start);
+    stream.permit(1, FIRST + 24 * FRAMES, start);
+    stream.deliver(FIRST + FRAMES, start, start);
+    stream.tick(start + Duration::from_millis(60));
+    let mut samples = [0.; FRAMES as usize];
+    let first = audio.read_span(&mut samples).unwrap();
+    assert_eq!(first.frames, samples.len());
+    let grant = stream.receiver.talk.as_ref().unwrap().id;
+    for step in 1..=4 {
+        let now = start + Duration::from_millis(80 * step);
+        stream.permit(step + 1, FIRST + 24 * FRAMES, now);
+        stream.tick(now);
+        assert!(audio.peek_span().is_none());
+    }
+    let arrival = start + Duration::from_millis(360);
+    let next = FIRST + 19 * FRAMES;
+    stream.deliver(next, arrival, arrival);
+    for ms in (0..=56).step_by(4) {
+        stream.tick(arrival + Duration::from_millis(ms));
+    }
+    assert_eq!(
+        stream.receiver.talk.as_ref().map(|talk| talk.id),
+        Some(grant)
+    );
+    let resumed = audio.read_span(&mut samples).unwrap();
+    assert_eq!(resumed.frames, samples.len());
+    assert_eq!(resumed.span.source_start, first.span.source_start + FRAMES);
+    assert_eq!(
+        resumed.span.born_ns,
+        Some(stream.endpoint.clock.at_ns(arrival))
+    );
+    assert_eq!(stream.receiver.last_timestamp_end, Some(next + FRAMES));
+    assert!(audio.peek_span().is_none());
+}
+
+#[tokio::test]
 async fn a_full_control_channel_cannot_create_a_grant_or_rtp_reference() {
     let mut stream = Stream::open().await;
     let now = Instant::now();
@@ -236,6 +381,20 @@ async fn renewing_a_lease_cannot_extend_the_age_of_queued_or_decoded_audio() {
         assert_eq!(audio.peek_span().is_some(), decoded);
         assert!(!stream.endpoint.ingress.radio_keyed());
     }
+}
+
+#[test]
+fn wall_clock_loss_and_rtp_discontinuities_have_distinct_limits() {
+    let second = u64::from(CLOCK_HZ);
+    assert!(!short_loss(MAX_RTP_GAP - 1, MAX_MEDIA_AGE));
+    assert!(!short_loss(
+        MAX_RTP_GAP,
+        MAX_MEDIA_AGE - Duration::from_nanos(1)
+    ));
+    assert!(short_loss(MAX_RTP_GAP, MAX_MEDIA_AGE));
+    assert!(short_loss(2 * MAX_RTP_GAP, MAX_MEDIA_AGE));
+    assert!(!short_loss(2 * MAX_RTP_GAP + 1, MAX_MEDIA_AGE));
+    assert!(!short_loss(second, SILENCE_TIMEOUT));
 }
 
 #[tokio::test]

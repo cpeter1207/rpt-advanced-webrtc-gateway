@@ -1,4 +1,4 @@
-//! One authenticated station descriptor per attachment, apart from the WebRTC driver.
+//! Station PCM and, for transceivers, an independent release stream per attachment.
 use super::*;
 use crate::control::Grant;
 #[cfg(test)]
@@ -10,6 +10,10 @@ use rptadv_gateway_media_sdk::{
     ScheduledReceive, Sdk, Span,
 };
 use std::{io, num::NonZeroU64, path::Path};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::UnixStream,
+};
 
 pub(crate) fn load_pcm_sdk() -> io::Result<Sdk> {
     // The service loads the installed ABI by its fixed SONAME.
@@ -74,13 +78,15 @@ struct Pipe {
     closed: Arc<AtomicBool>,
     control: Arc<AttachmentControl>,
     source: Arc<SourceClock>,
+    release: Option<UnixStream>,
+    pcm_floor: u64,
     down: ScheduledReceive,
     output: LinkAudioProducer,
     up: Audio,
     decoded: LinkAudioConsumer,
     events: Events,
     key_serial: u64,
-    keyed_until: u64,
+    hard_stop: u64,
     grant: Grant,
     burst: u64,
     expected_token: Option<u64>,
@@ -93,11 +99,12 @@ impl AudioRoute {
         grant: Grant,
         direction: Direction,
         closed: Arc<AtomicBool>,
+        release: Option<UnixStream>,
     ) -> io::Result<(Self, Endpoint, Arc<AttachmentControl>)> {
         use std::os::fd::AsFd;
         let sdk = load_pcm_sdk()?;
         let accepted = sdk.accept_offer(stream.as_fd(), &sdk_grant(&grant))?;
-        Self::attach(sdk, accepted, grant, direction, closed)
+        Self::attach(sdk, accepted, grant, direction, closed, release)
     }
 
     pub(crate) fn attach(
@@ -106,9 +113,14 @@ impl AudioRoute {
         grant: Grant,
         direction: Direction,
         closed: Arc<AtomicBool>,
+        release: Option<UnixStream>,
     ) -> io::Result<(Self, Endpoint, Arc<AttachmentControl>)> {
         if grant.rate != 48_000 || closed.load(Ordering::Acquire) {
             return Err(io::ErrorKind::InvalidInput.into());
+        }
+        if direction == Direction::Transceive {
+            // The station needs the original packet arrival for the silence watchdog.
+            sdk.require_timed_pcm()?;
         }
         let down = worker.open_scheduled_receive()?;
         let events = worker.open_events()?;
@@ -144,13 +156,15 @@ impl AudioRoute {
             closed,
             control: control.clone(),
             source,
+            release,
+            pcm_floor: 0,
             down,
             output,
             up,
             decoded,
             events,
             key_serial: 0,
-            keyed_until: 0,
+            hard_stop: 0,
             grant,
             burst: 0,
             expected_token: None,
@@ -197,7 +211,18 @@ impl Pipe {
         let mut interval = interval(Duration::from_millis(1));
         interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
-            interval.tick().await;
+            tokio::select! {
+                biased;
+                // The stream is one-way. EOF, an error or unexpected input
+                // closes admission before another PCM block can be published.
+                _ = async {
+                    match &mut self.release {
+                        Some(child) => child.read(&mut [0]).await,
+                        None => std::future::pending().await,
+                    }
+                } => return,
+                _ = interval.tick() => {}
+            }
             let now = self.sdk.now_ns();
             if self.closed.load(Ordering::Acquire)
                 || !self.control.admitted.load(Ordering::Acquire)
@@ -233,24 +258,48 @@ impl Pipe {
                 };
                 self.output.write(span, block.samples);
             }
-            if !self.control.transceive {
-                continue;
-            }
-            let gate = &self.control.gate;
-            let until = gate.until.load(Ordering::Acquire);
-            let authorized = !gate.muted.load(Ordering::Acquire) && until > local;
-            let expiry = self.control.lease.expires();
-            if self.keyed_until != 0
-                && (!authorized || self.keyed_until <= now)
-                && self.signal(now, false, expiry.min(now.saturating_add(TALK_WINDOW)))
-            {
-                self.keyed_until = 0;
-            }
-            let mut pcm = [0.; FRAMES];
-            let Some(read) = self.decoded.read_span(&mut pcm) else {
+            let Some(release) = &mut self.release else {
                 continue;
             };
-            if !authorized || read.span.stream != self.control.gate.epoch.load(Ordering::Acquire) {
+            let gate = &self.control.gate;
+            let hard_stop = gate.hard_stop.load(Ordering::Acquire);
+            let expiry = self.control.lease.expires();
+            if hard_stop != self.hard_stop {
+                // A missed sample lease is silence, not a hard key-off. The station
+                // owns the silence watchdog. An explicit clear cannot be overtaken.
+                let record = rptadv_gateway_media_sdk::HardRelease {
+                    serial: hard_stop,
+                    key_floor: self.key_serial,
+                    pcm_floor: self.pcm_floor,
+                }
+                .encode();
+                if !matches!(
+                    tokio::time::timeout(Duration::from_millis(20), release.write_all(&record))
+                        .await,
+                    Ok(Ok(()))
+                ) {
+                    return;
+                }
+                self.hard_stop = hard_stop;
+            }
+            let mut pcm = [0.; FRAMES];
+            let Some((read, original_birth)) = self.decoded.read_span_with_original_birth(&mut pcm)
+            else {
+                continue;
+            };
+            // Acquire the descriptor before sampling gate state: a new valid lease
+            // may have become visible while the pipe was waiting to read this span.
+            let gate = &self.control.gate;
+            // Read SDK time first: the conversion can only round the original
+            // receive time earlier, never move it later than actual receipt.
+            let now = self.sdk.now_ns();
+            let local = self.source.now_ns();
+            let until = gate.until.load(Ordering::Acquire);
+            if gate.muted.load(Ordering::Acquire)
+                || until <= local
+                || read.span.stream != gate.epoch.load(Ordering::Acquire)
+                || self.hard_stop != gate.hard_stop.load(Ordering::Acquire)
+            {
                 continue;
             }
             let Some(birth) = read.span.born_ns else {
@@ -264,16 +313,35 @@ impl Pipe {
             let Some(position) = self.grant.uplink.checked_add(read.span.source_start) else {
                 return;
             };
-            if expires > now
-                && self.up.publish(now, position, expires, &pcm[..read.frames])
-                && self.signal(now, true, expires)
+            if expires <= now {
+                continue;
+            }
+            let pcm = &pcm[..read.frames];
+            let Some(original_rx_ns) = original_birth
+                .and_then(|original| local.checked_sub(original))
+                .and_then(|age| now.checked_sub(age))
+            else {
+                // The receiver never enqueues concealment as an original span.
+                continue;
+            };
+            let Some(end) = position.checked_add(read.frames as u64) else {
+                return;
+            };
+            match self
+                .up
+                .publish_received(now, position, expires, original_rx_ns, pcm)
             {
-                self.keyed_until = expires;
+                Ok(true) => {
+                    self.pcm_floor = self.pcm_floor.max(end);
+                    self.signal(now, expires);
+                }
+                Ok(false) => {}
+                Err(_) => return,
             }
         }
     }
 
-    fn signal(&mut self, now: u64, on: bool, expires: u64) -> bool {
+    fn signal(&mut self, now: u64, expires: u64) -> bool {
         let Some(token) = self.key_serial.checked_add(1) else {
             return false;
         };
@@ -282,7 +350,7 @@ impl Pipe {
             .send(
                 now,
                 Signal {
-                    kind: EventKind::RemoteKey(on),
+                    kind: EventKind::RemoteKey(true),
                     token,
                     expires,
                 },

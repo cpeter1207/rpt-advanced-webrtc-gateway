@@ -13,9 +13,10 @@ pub mod quality;
 pub mod relay;
 /// Relative clock intervals reported by authenticated RTCP sender feedback.
 pub mod reports;
-mod timing;
 pub use driver::{ConnectionState, IceRestartBasis, RelaySocket, UdpDriver};
-pub use timing::{MediaAnchor, ReceiveGate, ReceiveLease, native_delta_ns};
+pub use rptadv_endpoint_audio::webrtc_timing::{
+    MediaAnchor, ReceiveGate, ReceiveLease, native_delta_ns,
+};
 
 pub use str0m::change::{SdpAnswer, SdpOffer, SdpPendingOffer};
 pub use str0m::channel::{ChannelConfig, ChannelId, Reliability};
@@ -124,6 +125,46 @@ pub fn channel_kind(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delayed_timing_updates_leave_the_current_grant_and_deadline_intact() {
+        use super::channel::{Coordinate, Lease};
+        use std::{ops::Range, time::Duration};
+
+        let now = Instant::now();
+        let tick = |millis| now + Duration::from_millis(millis);
+        let lease = |grant, sequence, samples: Range<u64>, expires_at| {
+            let wire = Lease {
+                grant: Coordinate(grant),
+                epoch: Coordinate(grant),
+                sequence: Coordinate(sequence),
+                start: Coordinate(samples.start),
+                end: Coordinate(samples.end),
+            }
+            .encode()
+            .unwrap();
+            Lease::decode(&wire)
+                .unwrap()
+                .with_local_expiry(expires_at)
+                .unwrap()
+        };
+        let mut gate = ReceiveGate::new(16, 16, Duration::from_millis(20));
+        assert!(gate.update(tick(0), lease(16, 1, 1_000..1_960, tick(12))));
+
+        let previous_grant = lease(15, 14, 40_000..40_960, tick(18));
+        assert!(!gate.update(tick(3), previous_grant));
+        let queued_renewal = lease(16, 2, 1_960..2_920, tick(5));
+        assert!(!gate.update(tick(5), queued_renewal));
+        assert_eq!(gate.deadline(), Some(tick(12)));
+        assert!(gate.permits(tick(5), Some(1_000..1_960)));
+        assert!(!gate.permits(tick(5), Some(1_960..2_920)));
+
+        assert!(gate.update(tick(6), lease(16, 3, 1_960..2_920, tick(18))));
+        assert_eq!(gate.deadline(), Some(tick(18)));
+        assert!(!gate.permits(tick(6), Some(1_000..1_960)));
+        assert!(gate.permits(tick(6), Some(1_960..2_920)));
+        assert!(!gate.current(tick(18)));
+    }
 
     #[test]
     fn only_rejected_rtp_without_a_format_needs_sdp_repair() {

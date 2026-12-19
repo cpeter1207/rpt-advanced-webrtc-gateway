@@ -98,6 +98,68 @@ fn replacing_a_port_or_the_station_revokes_only_affected_grants() {
     assert!(bridge.admission(&other).is_none());
 }
 
+#[test]
+fn release_requires_the_same_identifiable_station_process() {
+    let parent = (1001, Some(42));
+    assert!(check_release_peer(parent, parent).is_ok());
+    for child in [(1002, Some(42)), (1001, Some(43)), (1001, None)] {
+        assert_eq!(
+            check_release_peer(parent, child).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+    assert!(check_release_peer((1001, None), (1001, None)).is_err());
+}
+
+#[tokio::test]
+async fn only_transceivers_require_a_release_stream() {
+    use rptadv_endpoint_audio::receive_status::ReceiveStatus;
+    for direction in [Direction::ReceiveOnly, Direction::Transceive] {
+        let bridge = Bridge::new(
+            id(1),
+            id(2),
+            live(77),
+            crate::transport::load_pcm_sdk().unwrap(),
+        );
+        let mut pending = admission(Binding {
+            direction,
+            ..binding(33, 1)
+        });
+        let key = pending.binding.key;
+        let transceive = direction == Direction::Transceive;
+        pending.observation.lock().unwrap().transceive = transceive;
+        pending.keys = transceive.then(|| Arc::new(ReceiveStatus::unkeyed()));
+        let mut routes = bridge.attach(pending).unwrap();
+        let (a, b) = UnixStream::pair().unwrap();
+        let g = grant(41);
+        let _offer = g.offer(&a).unwrap();
+        let (_parent, child) = tokio::net::UnixStream::pair().unwrap();
+        let mut wrong = (!transceive).then_some(child);
+        assert_eq!(
+            bridge
+                .install(&b, key, g.clone(), false, &mut wrong)
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        assert!(routes.take().is_none());
+        assert_eq!(bridge.inventory()[0].endpoint, None);
+
+        let g = grant(42);
+        let offer = g.offer(&a).unwrap();
+        let (_parent, child) = tokio::net::UnixStream::pair().unwrap();
+        let mut release = transceive.then_some(child);
+        let _route = bridge
+            .install(&b, key, g.clone(), false, &mut release)
+            .unwrap();
+        let _owner = offer.confirm().unwrap();
+        assert!(release.is_none());
+        assert!(routes.take().unwrap().admitted());
+        assert_eq!(bridge.inventory()[0].endpoint, Some(g.endpoint));
+    }
+}
+
 #[tokio::test]
 async fn redirect_fences_the_old_descriptor_before_successor_delivery() {
     let bridge = Bridge::new(
@@ -125,7 +187,7 @@ async fn redirect_fences_the_old_descriptor_before_successor_delivery() {
     let offer = missing.offer(&a).unwrap();
     assert_eq!(
         bridge
-            .install(&b, key, missing, false)
+            .install(&b, key, missing, false, &mut None)
             .err()
             .unwrap()
             .kind(),
@@ -138,18 +200,24 @@ async fn redirect_fences_the_old_descriptor_before_successor_delivery() {
     };
     let _narrow = narrow.offer(&a).unwrap();
     assert_eq!(
-        bridge.install(&b, key, narrow, false).err().unwrap().kind(),
+        bridge
+            .install(&b, key, narrow, false, &mut None)
+            .err()
+            .unwrap()
+            .kind(),
         io::ErrorKind::InvalidInput
     );
     assert_eq!(observation.lock().unwrap().graph_generation, 0);
     let offer = g.offer(&a).unwrap();
-    let pump = bridge.install(&b, key, g.clone(), false).unwrap();
+    let pump = bridge
+        .install(&b, key, g.clone(), false, &mut None)
+        .unwrap();
     let (_station, _audio) = offer.confirm().unwrap();
     let next = grant(42);
     let _busy = next.offer(&a).unwrap();
     assert_eq!(
         bridge
-            .install(&b, key, next.clone(), false)
+            .install(&b, key, next.clone(), false, &mut None)
             .err()
             .unwrap()
             .kind(),
@@ -213,11 +281,13 @@ async fn redirect_fences_the_old_descriptor_before_successor_delivery() {
         },
     ] {
         let _wrong = stale.offer(&a).unwrap();
-        assert!(bridge.install(&b, key, stale, false).is_err());
+        assert!(bridge.install(&b, key, stale, false, &mut None).is_err());
         assert!(old.admitted());
     }
     let offer = next.offer(&a).unwrap();
-    let _route = bridge.install(&b, key, next.clone(), true).unwrap();
+    let _route = bridge
+        .install(&b, key, next.clone(), true, &mut None)
+        .unwrap();
     let (_station2, _audio2) = offer.confirm().unwrap();
     assert!(!old.admitted());
     let current = routes.take().unwrap();
@@ -337,7 +407,8 @@ fn closing_during_descriptor_setup_prevents_publication() {
     let (a, b) = UnixStream::pair().unwrap();
     let g = grant(41);
     let _offer = g.offer(&a).unwrap();
-    let prepared = AudioRoute::accept(&b, g.clone(), request.direction, closed.clone()).unwrap();
+    let prepared =
+        AudioRoute::accept(&b, g.clone(), request.direction, closed.clone(), None).unwrap();
     closed.store(true, Ordering::Release);
     assert_eq!(
         row.finish_install(slot, g, false, prepared)

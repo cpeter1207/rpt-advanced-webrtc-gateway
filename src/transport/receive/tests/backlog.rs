@@ -149,23 +149,76 @@ async fn a_short_gap_preserves_the_grant_but_silent_loss_rejects_late_renewal() 
     stream.start(start);
     stream.permit(1, FIRST + 4 * FRAMES, start);
     let grant = Coordinate(stream.receiver.talk.as_ref().unwrap().id);
+    stream.deliver(FIRST + FRAMES, start, start);
+
+    // Use the real RTP source with controlled RTCP intervals. Advance both
+    // clocks together so the next report can prove the history survived.
+    let ssrc = stream.packet.header.ssrc;
+    let report = |index: u64| {
+        let elapsed = Duration::from_millis(index * 20);
+        SenderFeedback {
+            mid: "audio".into(),
+            rid: None,
+            received_at: start + elapsed,
+            sender_info: str0m::rtp::rtcp::SenderInfo {
+                ssrc,
+                ntp_time: std::time::UNIX_EPOCH + elapsed,
+                rtp_time: MediaTime::new(FIRST + index * FRAMES, Frequency::FORTY_EIGHT_KHZ),
+                sender_packet_count: 0,
+                sender_octet_count: 0,
+            },
+        }
+    };
+    let view = stream.receiver.observation.clone();
+    let rate = || view.lock().unwrap().sender_rate;
+    stream.receiver.sender_feedback(&report(1));
+    stream.receiver.sender_feedback(&report(2));
+    assert_eq!(rate().unwrap().rtp_ticks, Coordinate(FRAMES));
+
+    let cutoff = start + Duration::from_millis(100);
+    stream.tick(start + Duration::from_millis(60));
+    stream.tick(cutoff - Duration::from_nanos(1));
+    assert!(stream.endpoint.ingress.radio_keyed());
+    stream.tick(cutoff);
+    assert!(!stream.endpoint.ingress.radio_keyed());
+    assert_eq!(stream.endpoint.ingress.write(&[0.5], 1, 0, 0), 0);
+    assert_eq!(stream.receiver.talk.as_ref().unwrap().id, grant.0);
+    assert_eq!(rate().unwrap().rtp_ticks, Coordinate(FRAMES));
+    let gap = start + Duration::from_millis(200);
+    stream.request(gap);
+    stream.deliver(FIRST + 3 * FRAMES, gap, gap);
+    assert!(stream.receiver.received.is_empty());
+    assert_eq!(stream.receiver.talk.as_ref().unwrap().id, grant.0);
+
     let quiet = start + Duration::from_millis(350);
     stream.tick(quiet);
-    assert_eq!(stream.endpoint.ingress.write(&[0.5], 1, 0, 0), 0);
-    stream.permit(2, FIRST + 6 * FRAMES, quiet);
-    // A callback arriving late from before the restart cannot revive old audio.
-    stream.deliver(FIRST + FRAMES, quiet - Duration::from_millis(1), quiet);
+    stream.permit(2, FIRST + 21 * FRAMES, quiet);
+    // The same RTP position is eligible only with a fresh arrival.
+    let next = FIRST + 18 * FRAMES;
+    stream.deliver(next, quiet - Duration::from_millis(1), quiet);
     assert!(stream.receiver.received.is_empty());
-    stream.deliver(FIRST + 2 * FRAMES, quiet, quiet);
-    assert!(!stream.receiver.received.is_empty());
+    stream.deliver(next, quiet, quiet);
+    assert_eq!(stream.receiver.received.get(&next), Some(&quiet));
+    stream.receiver.sender_feedback(&report(18));
+    assert_eq!(rate().unwrap().rtp_ticks, Coordinate(16 * FRAMES));
+    stream.tick(quiet + Duration::from_millis(60));
+    assert!(stream.endpoint.ingress.radio_keyed());
+    assert_eq!(stream.receiver.last_timestamp_end, Some(next + FRAMES));
+    assert_eq!(stream.receiver.talk.as_ref().unwrap().id, grant.0);
+
     let lost = quiet + Duration::from_secs(1);
+    stream.tick(lost - Duration::from_nanos(1));
+    assert_eq!(stream.receiver.talk.as_ref().unwrap().id, grant.0);
     stream.tick(lost);
+    assert!(stream.receiver.talk.is_none());
+    assert!(stream.receiver.source.is_none());
+    assert!(rate().is_none());
     let lease = Lease {
         grant,
         epoch: grant,
         sequence: Coordinate(3),
-        start: Coordinate(FIRST + 3 * FRAMES),
-        end: Coordinate(FIRST + 8 * FRAMES),
+        start: Coordinate(next + FRAMES),
+        end: Coordinate(next + 6 * FRAMES),
     };
     stream
         .receiver

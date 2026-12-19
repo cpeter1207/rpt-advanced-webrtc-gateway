@@ -361,7 +361,7 @@ async fn observe_sender_rate(
     mid: Mid,
     status: &Mutex<WebRtcObservation>,
     key: WorkKey,
-    hold_next_report: bool,
+    silence_gate: Option<&ingress::Gate>,
 ) -> Option<tokio::sync::oneshot::Sender<()>> {
     use webrtc::{
         RtpWrite, SeqNo,
@@ -479,7 +479,7 @@ async fn observe_sender_rate(
         }
     }
 
-    if hold_next_report {
+    let Some(gate) = silence_gate else {
         let (mut held, resume) = pause_transport_at(key, Checkpoint::SenderFeedback);
         loop {
             tokio::select! {
@@ -496,31 +496,40 @@ async fn observe_sender_rate(
                 )),
             }
         }
-    }
+    };
 
-    // Losing the timing refresh must retire the active source without closing
-    // the authenticated control channel or waiting for a browser release.
-    let quiet = tokio::time::sleep(Duration::from_millis(2 * u64::from(TIMING_LIFETIME_MS)));
-    tokio::pin!(quiet);
-    loop {
+    // Stop sending RTP and timing. RTCP can still update or invalidate the
+    // estimate, so wait for the actual talk retirement on this attachment.
+    assert_eq!(gate.hard_stop.load(Ordering::Acquire), 0);
+    while gate.hard_stop.load(Ordering::Acquire) == 0 {
         tokio::select! {
-            _ = &mut quiet => break,
+            _ = tick.tick() => {},
             event = browser.next_event() => {
                 assert!(!matches!(event.unwrap(), Event::Closed | Event::ChannelClose(_)));
             }
         }
     }
-    assert!(sender_rate().is_none());
     request_talk(browser);
-    let Control::TalkGranted {
-        grant: next_grant,
-        epoch: next_epoch,
-    } = control(browser).await
-    else {
-        panic!("an expired talk lease must allow a fresh grant");
-    };
-    assert!(next_grant.0 > grant.0);
-    assert_eq!(next_grant, next_epoch);
+    loop {
+        match control(browser).await {
+            Control::ObservedRtp { reference, .. } => {
+                assert_eq!(reference.epoch, epoch);
+                assert_eq!(reference.ssrc, *ssrc);
+                assert_eq!(reference.source_generation.0, key.ice_generation);
+            }
+            Control::TalkGranted {
+                grant: next_grant,
+                epoch: next_epoch,
+            } => {
+                assert!(next_grant.0 > grant.0);
+                assert_eq!(next_grant, next_epoch);
+                break;
+            }
+            _ => panic!("expected a new talk grant on the same channel"),
+        }
+    }
+    // Issuing the next grant is serialized after resetting the old source.
+    assert!(sender_rate().is_none());
     None
 }
 
@@ -531,6 +540,7 @@ struct TrialStation {
     inner: FixtureStation,
     revoked: Arc<AtomicBool>,
     route: Mutex<Option<mpsc::Sender<Endpoint>>>,
+    gate: Mutex<Option<Arc<ingress::Gate>>>,
     deferred: AtomicBool,
 }
 
@@ -550,6 +560,7 @@ impl Station for TrialStation {
         let endpoint =
             Endpoint::for_playout_test(Arc::new(SourceClock::new(Instant::now())), egress);
         if !self.deferred.load(Ordering::Acquire) {
+            *self.gate.lock().unwrap() = Some(endpoint.ingress.gate.clone());
             sender.try_send(endpoint).unwrap();
         }
         request.observation.lock().unwrap().graph_generation = 1;
@@ -707,8 +718,10 @@ fn attached_transceiver_publishes_the_negotiated_senders_relative_clock() {
     trial(async |ctx, browser| {
         ctx.ready(browser).await;
         let status = ctx.running().observation.clone();
+        let station = ctx.engine.as_ref().unwrap();
+        let gate = station.gate.lock().unwrap().clone().unwrap();
         assert!(
-            observe_sender_rate(browser, ctx.mid, &status, ctx.key, false)
+            observe_sender_rate(browser, ctx.mid, &status, ctx.key, Some(&gate))
                 .await
                 .is_none()
         );
@@ -726,7 +739,7 @@ fn restart_ignores_control_opus_and_sender_reports_selected_on_the_retired_trans
             let control = ctx.ready(browser).await;
             let resume = if matches!(checkpoint, Checkpoint::SenderFeedback) {
                 let status = ctx.running().observation.clone();
-                let release = observe_sender_rate(browser, ctx.mid, &status, ctx.key, true)
+                let release = observe_sender_rate(browser, ctx.mid, &status, ctx.key, None)
                     .await
                     .unwrap();
                 assert!(status.lock().unwrap().sender_rate.is_some());
@@ -858,7 +871,7 @@ fn controller_inhibit_discards_a_selected_sender_report() {
     trial(async |ctx, browser| {
         ctx.ready(browser).await;
         let status = ctx.running().observation.clone();
-        let resume = observe_sender_rate(browser, ctx.mid, &status, ctx.key, true)
+        let resume = observe_sender_rate(browser, ctx.mid, &status, ctx.key, None)
             .await
             .unwrap();
         let previous = status.lock().unwrap().sender_rate;

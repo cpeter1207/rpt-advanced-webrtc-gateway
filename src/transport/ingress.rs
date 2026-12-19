@@ -8,11 +8,17 @@ pub(super) struct Gate {
     // Unmuting allows a new request. It cannot reopen an existing talk.
     pub interrupted: AtomicBool,
     pub epoch: AtomicU64,
+    pub hard_stop: AtomicU64,
     pub until: AtomicU64,
 }
 
 impl Gate {
     pub fn revoke(&self) {
+        self.suspend_samples();
+        self.hard_stop.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn suspend_samples(&self) {
         self.until.store(0, Ordering::Release);
         self.epoch.fetch_add(1, Ordering::AcqRel);
     }
@@ -47,6 +53,10 @@ impl Ingress {
 
     pub fn revoke(&self) {
         self.gate.revoke();
+    }
+
+    pub fn suspend_samples(&self) {
+        self.gate.suspend_samples();
     }
 
     pub fn set_deadline(&self, until: u64) {

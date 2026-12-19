@@ -1,6 +1,6 @@
 [package]
 name = "rpt-advanced-webrtc-gateway"
-version = "0.1.0-alpha2"
+version = "0.1.0-alpha3"
 rust-version = "1.88"
 edition = "2024"
 license = "GPL-2.0-or-later"
@@ -10,7 +10,7 @@ publish = false
 [dependencies]
 rptadv-station-ipc = { git = "https://github.com/cpeter1207/rpt_advanced", rev = "99c1867b09d128dabc4f537d0800fa6df7381622" }
 rptadv-jitter-client = { git = "https://github.com/cpeter1207/rpt_advanced", rev = "99c1867b09d128dabc4f537d0800fa6df7381622" }
-rptadv-endpoint-audio = { git = "https://github.com/cpeter1207/rpt-advanced-endpoint-audio", rev = "ef7fbc0e6280814d6c7ec6d22dae39677d127f7c" }
+rptadv-endpoint-audio = { git = "https://github.com/cpeter1207/rpt-advanced-endpoint-audio", rev = "e2b35d2e3afc8783ecaa4b466d3f40ff8e1a844c" }
 uuid = { version = "1", default-features = false, features = ["serde"] }
 rptadv-peer-support = { git = "https://github.com/cpeter1207/rpt_advanced", rev = "99c1867b09d128dabc4f537d0800fa6df7381622", default-features = false }
 libloading = "0.8"
@@ -32,4 +32,4 @@ turn-client-rustls = { git = "https://github.com/cpeter1207/rpt_advanced", rev =
 [dependencies.rptadv-gateway-media-sdk]
 package = "rptadv-gateway-pcm-sdk"
 git = "https://github.com/cpeter1207/rpt-advanced-asl-gateway"
-rev = "0f4b9e8d8cd0196e122d977d2bb4ea7a1133a760"
+rev = "44187236bd644b2adb87bb0c0a14ba61ff0fd73f"

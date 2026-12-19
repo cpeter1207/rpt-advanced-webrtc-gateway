@@ -857,7 +857,7 @@ dependencies = [
 
 [[package]]
 name = "rpt-advanced-webrtc-gateway"
-version = "0.1.0-alpha2"
+version = "0.1.0-alpha3"
 dependencies = [
  "libloading",
  "ring",
@@ -891,7 +891,7 @@ dependencies = [
 [[package]]
 name = "rptadv-endpoint-audio"
 version = "0.1.0-alpha25"
-source = "git+https://github.com/cpeter1207/rpt-advanced-endpoint-audio?rev=ef7fbc0e6280814d6c7ec6d22dae39677d127f7c#ef7fbc0e6280814d6c7ec6d22dae39677d127f7c"
+source = "git+https://github.com/cpeter1207/rpt-advanced-endpoint-audio?rev=e2b35d2e3afc8783ecaa4b466d3f40ff8e1a844c#e2b35d2e3afc8783ecaa4b466d3f40ff8e1a844c"
 dependencies = [
  "crossbeam-queue",
  "rtrb",
@@ -899,8 +899,8 @@ dependencies = [
 
 [[package]]
 name = "rptadv-gateway-pcm-sdk"
-version = "0.1.0-alpha2"
-source = "git+https://github.com/cpeter1207/rpt-advanced-asl-gateway?rev=0f4b9e8d8cd0196e122d977d2bb4ea7a1133a760#0f4b9e8d8cd0196e122d977d2bb4ea7a1133a760"
+version = "0.1.0-alpha3"
+source = "git+https://github.com/cpeter1207/rpt-advanced-asl-gateway?rev=44187236bd644b2adb87bb0c0a14ba61ff0fd73f#44187236bd644b2adb87bb0c0a14ba61ff0fd73f"
 dependencies = [
  "bindgen",
  "libloading",

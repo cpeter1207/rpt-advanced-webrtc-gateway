@@ -28,6 +28,13 @@ mod observation;
 #[cfg(test)]
 mod tests;
 
+fn check_release_peer(parent: (u32, Option<i32>), child: (u32, Option<i32>)) -> io::Result<()> {
+    if parent.1.is_none() || parent != child {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
+}
+
 pub struct Bridge {
     station: Id,
     worker: Id,
@@ -204,6 +211,23 @@ impl Bridge {
         true
     }
 
+    pub(crate) fn take_release(
+        &self,
+        parent: &tokio::net::UnixStream,
+    ) -> io::Result<tokio::net::UnixStream> {
+        let expected = parent.peer_cred()?;
+        let child = self.sdk.require_release_sideband()?.take(parent.as_fd())?;
+        let child = std::os::unix::net::UnixStream::from(child);
+        child.set_nonblocking(true)?;
+        let child = tokio::net::UnixStream::from_std(child)?;
+        let observed = child.peer_cred()?;
+        check_release_peer(
+            (expected.uid(), expected.pid()),
+            (observed.uid(), observed.pid()),
+        )?;
+        Ok(child)
+    }
+
     /// Consume one descriptor marker between frames. All socket operations here use DONTWAIT.
     pub fn install(
         &self,
@@ -211,6 +235,7 @@ impl Bridge {
         key: WorkKey,
         grant: Grant,
         muted: bool,
+        release: &mut Option<tokio::net::UnixStream>,
     ) -> io::Result<AudioRoute> {
         // Consume the marker even for stale ICE so the next frame stays aligned.
         let accepted = self
@@ -218,7 +243,8 @@ impl Bridge {
             .accept_offer(stream.as_fd(), &crate::transport::sdk_grant(&grant))?;
         let mut state = self.state.lock().unwrap();
         let row = state.route(key).ok_or(io::ErrorKind::NotConnected)?;
-        if grant.worker != self.worker
+        if (row.request.binding.direction == Direction::Transceive) != release.is_some()
+            || grant.worker != self.worker
             || grant.station != self.station
             || row.installed.as_ref().is_some_and(|(prev, _)| {
                 grant.generation <= prev.generation || grant.endpoint == prev.endpoint
@@ -237,6 +263,7 @@ impl Bridge {
             grant.clone(),
             row.request.binding.direction,
             row.request.closed.clone(),
+            release.take(),
         )?;
         row.finish_install(slot, grant, muted, prepared)
     }

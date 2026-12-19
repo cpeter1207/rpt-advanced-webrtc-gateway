@@ -3,7 +3,7 @@
 PACKAGE := rpt-advanced-webrtc-gateway
 TURNSERVER ?= /usr/bin/turnserver
 PYTHON ?= python3
-PACKAGE_VERSION ?= 0.1.0-alpha2
+PACKAGE_VERSION ?= 0.1.0-alpha3
 SOURCE := $(PACKAGE)-$(PACKAGE_VERSION)
 MULTIARCH := $(shell dpkg-architecture -qDEB_HOST_MULTIARCH)
 CARGO_TARGET_DIR ?= $(CURDIR)/target

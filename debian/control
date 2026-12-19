@@ -4,7 +4,7 @@ Priority: optional
 Maintainer: Chris Peterson <cpeter1207@users.noreply.github.com>
 Build-Depends: debhelper-compat (= 13), cargo (>= 1.88), rustc (>= 1.88),
  pkg-config, libssl-dev, libclang-dev,
- librptadv-gateway-pcm-dev (>= 0.1.0~alpha2-1) <!pkg.rpt-advanced-webrtc-gateway.sdk>,
+ librptadv-gateway-pcm-dev (>= 0.1.0~alpha3-1) <!pkg.rpt-advanced-webrtc-gateway.sdk>,
  librptadv-codec-dev (>= 0.1.0~alpha2) <!pkg.rpt-advanced-webrtc-gateway.sdk>,
  librptadv-jitter-adapter-dev (>= 0.1.0~alpha30-1) <!pkg.rpt-advanced-webrtc-gateway.sdk>,
  python3 <!nocheck>, openssl <!nocheck>, coturn <!nocheck>, iproute2 <!nocheck>,
@@ -17,7 +17,7 @@ Rules-Requires-Root: no
 Package: rpt-advanced-webrtc-gateway
 Architecture: amd64 arm64
 Depends: ${misc:Depends}, ${shlibs:Depends},
- librptadv-gateway-pcm1 (>= 0.1.0~alpha2-1), librptadv-jitter-adapter1 (>= 0.1.0~alpha30-1), librptadv-codec-opus1 (>= 0.1.0~alpha2)
+ librptadv-gateway-pcm1 (>= 0.1.0~alpha3-1), librptadv-jitter-adapter1 (>= 0.1.0~alpha30-1), librptadv-codec-opus1 (>= 0.1.0~alpha2)
 Suggests: rpt-advanced (>= 0.1.0~alpha30-1)
 Description: supervised RPT Advanced browser audio gateway
  Run WebRTC signaling and media for one authenticated local station.

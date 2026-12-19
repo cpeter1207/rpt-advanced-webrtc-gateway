@@ -113,6 +113,218 @@ impl Stream {
 }
 
 #[tokio::test]
+async fn the_first_rtp_observation_must_precede_grant_expiry_and_cannot_key_audio() {
+    // Distinguish browser startup from dispatch delay using the same Opus unit.
+    // A first observation is only an anchor. It cannot renew or key the session.
+    for (arrival_ms, dispatch_ms, observed) in [
+        (100, 112, true),
+        (499, 499, true),
+        (499, 500, false),
+        (500, 500, false),
+        (1084, 1096, false),
+    ] {
+        let mut stream = Stream::open().await;
+        let start = Instant::now();
+        stream.request(start);
+        let dispatch = start + Duration::from_millis(dispatch_ms);
+        stream.deliver(FIRST, start + Duration::from_millis(arrival_ms), dispatch);
+        if observed {
+            assert_eq!(stream.observation(), (FIRST + FRAMES, dispatch));
+            assert_eq!(
+                stream.receiver.deadline(),
+                Some(start + Duration::from_millis(500))
+            );
+        } else {
+            assert!(stream.receiver.talk.is_none());
+        }
+        assert!(stream.receiver.received.is_empty());
+        assert_eq!(stream.endpoint.ingress.write(&[0.5], 1, 0, 0), 0);
+    }
+}
+
+#[tokio::test]
+async fn a_short_gap_preserves_the_grant_but_silent_loss_rejects_late_renewal() {
+    let mut stream = Stream::open().await;
+    let start = Instant::now();
+    stream.start(start);
+    stream.permit(1, FIRST + 4 * FRAMES, start);
+    let grant = Coordinate(stream.receiver.talk.as_ref().unwrap().id);
+    stream.deliver(FIRST + FRAMES, start, start);
+
+    // Use the real RTP source with controlled RTCP intervals. Advance both
+    // clocks together so the next report can prove the history survived.
+    let ssrc = stream.packet.header.ssrc;
+    let report = |index: u64| {
+        let elapsed = Duration::from_millis(index * 20);
+        SenderFeedback {
+            mid: "audio".into(),
+            rid: None,
+            received_at: start + elapsed,
+            sender_info: str0m::rtp::rtcp::SenderInfo {
+                ssrc,
+                ntp_time: std::time::UNIX_EPOCH + elapsed,
+                rtp_time: MediaTime::new(FIRST + index * FRAMES, Frequency::FORTY_EIGHT_KHZ),
+                sender_packet_count: 0,
+                sender_octet_count: 0,
+            },
+        }
+    };
+    let view = stream.receiver.observation.clone();
+    let rate = || view.lock().unwrap().sender_rate;
+    stream.receiver.sender_feedback(&report(1));
+    stream.receiver.sender_feedback(&report(2));
+    assert_eq!(rate().unwrap().rtp_ticks, Coordinate(FRAMES));
+
+    let cutoff = start + Duration::from_millis(100);
+    stream.tick(start + Duration::from_millis(60));
+    stream.tick(cutoff - Duration::from_nanos(1));
+    assert!(stream.endpoint.ingress.radio_keyed());
+    stream.tick(cutoff);
+    assert!(!stream.endpoint.ingress.radio_keyed());
+    assert_eq!(stream.endpoint.ingress.write(&[0.5], 1, 0, 0), 0);
+    assert_eq!(stream.receiver.talk.as_ref().unwrap().id, grant.0);
+    assert_eq!(rate().unwrap().rtp_ticks, Coordinate(FRAMES));
+    let gap = start + Duration::from_millis(200);
+    stream.request(gap);
+    stream.deliver(FIRST + 3 * FRAMES, gap, gap);
+    assert!(stream.receiver.received.is_empty());
+    assert_eq!(stream.receiver.talk.as_ref().unwrap().id, grant.0);
+
+    let quiet = start + Duration::from_millis(350);
+    stream.tick(quiet);
+    stream.permit(2, FIRST + 21 * FRAMES, quiet);
+    // The same RTP position is eligible only with a fresh arrival.
+    let next = FIRST + 18 * FRAMES;
+    stream.deliver(next, quiet - Duration::from_millis(1), quiet);
+    assert!(stream.receiver.received.is_empty());
+    stream.deliver(next, quiet, quiet);
+    assert_eq!(stream.receiver.received.get(&next), Some(&quiet));
+    stream.receiver.sender_feedback(&report(18));
+    assert_eq!(rate().unwrap().rtp_ticks, Coordinate(16 * FRAMES));
+    stream.tick(quiet + Duration::from_millis(60));
+    assert!(stream.endpoint.ingress.radio_keyed());
+    assert_eq!(stream.receiver.last_timestamp_end, Some(next + FRAMES));
+    assert_eq!(stream.receiver.talk.as_ref().unwrap().id, grant.0);
+
+    let lost = quiet + Duration::from_secs(1);
+    stream.tick(lost - Duration::from_nanos(1));
+    assert_eq!(stream.receiver.talk.as_ref().unwrap().id, grant.0);
+    stream.tick(lost);
+    assert!(stream.receiver.talk.is_none());
+    assert!(stream.receiver.source.is_none());
+    assert!(rate().is_none());
+    let lease = Lease {
+        grant,
+        epoch: grant,
+        sequence: Coordinate(3),
+        start: Coordinate(next + FRAMES),
+        end: Coordinate(next + 6 * FRAMES),
+    };
+    stream
+        .receiver
+        .timing(&lease.encode().unwrap(), &stream.endpoint, lost)
+        .unwrap();
+    assert!(stream.receiver.talk.is_none());
+    assert!(stream.receiver.received.is_empty());
+    assert_eq!(stream.endpoint.ingress.write(&[0.5], 1, 0, 0), 0);
+}
+
+#[tokio::test]
+async fn lease_traffic_alone_cannot_keep_a_silent_source_alive() {
+    let mut stream = Stream::open().await;
+    let start = Instant::now();
+    stream.start(start);
+    stream.permit(1, FIRST + 4 * FRAMES, start);
+    // Two originals arrive out of order before playout. The late predecessor
+    // can fill the jitter queue, but only advancing RTP can extend the talk.
+    let received = start + Duration::from_millis(10);
+    stream.deliver(
+        FIRST + 2 * FRAMES,
+        received,
+        received + Duration::from_millis(12),
+    );
+    let reordered = received + Duration::from_millis(13);
+    let earlier = FIRST + FRAMES;
+    stream.deliver(earlier, reordered, reordered);
+    assert_eq!(stream.receiver.received.get(&earlier), Some(&reordered));
+    let talk = stream.receiver.talk.as_ref().unwrap();
+    assert_eq!(talk.admitted_end, Some(FIRST + 3 * FRAMES));
+    assert_eq!(talk.last_original, Some(received));
+    stream.tick(start + Duration::from_millis(80));
+    assert!(stream.endpoint.ingress.radio_keyed());
+    let grant = Coordinate(stream.receiver.talk.as_ref().unwrap().id);
+    let end = FIRST + FRAMES + u64::from(CLOCK_HZ);
+    for step in 1..=12 {
+        let now = start + Duration::from_millis(80 * step);
+        let lease = Lease {
+            grant,
+            epoch: grant,
+            sequence: Coordinate(step + 1),
+            start: Coordinate(FIRST + FRAMES),
+            end: Coordinate(end),
+        };
+        stream
+            .receiver
+            .timing(&lease.encode().unwrap(), &stream.endpoint, now)
+            .unwrap();
+        stream.tick(now);
+    }
+    let stop = received + SILENCE_TIMEOUT;
+    assert_eq!(stream.receiver.deadline(), Some(stop));
+    stream.tick(stop);
+    stream.deliver(end - FRAMES, stop, stop);
+    assert!(stream.receiver.talk.is_none());
+    assert!(stream.receiver.received.is_empty());
+    assert!(!stream.endpoint.ingress.radio_keyed());
+}
+
+#[tokio::test]
+async fn a_live_lease_can_resume_after_a_real_gap_without_replaying_silence() {
+    let mut stream = Stream::open().await;
+    let (input, mut audio) = Ingress::open(4 * FRAMES as usize, 8);
+    stream.endpoint.ingress = input;
+    let start = Instant::now();
+    stream.start(start);
+    stream.permit(1, FIRST + 24 * FRAMES, start);
+    stream.deliver(FIRST + FRAMES, start, start);
+    stream.tick(start + Duration::from_millis(60));
+    let mut samples = [0.; FRAMES as usize];
+    let first = audio.read_span(&mut samples).unwrap();
+    assert_eq!(first.frames, samples.len());
+    let grant = stream.receiver.talk.as_ref().unwrap().id;
+    for step in 1..=4 {
+        let now = start + Duration::from_millis(80 * step);
+        stream.permit(step + 1, FIRST + 24 * FRAMES, now);
+        stream.tick(now);
+        assert!(audio.peek_span().is_none());
+    }
+    let arrival = start + Duration::from_millis(360);
+    let next = FIRST + 19 * FRAMES;
+    stream.deliver(next, arrival, arrival);
+    // A fresh arrival from just before the resumed position is still too late.
+    let predecessor = next - FRAMES;
+    stream.deliver(predecessor, arrival, arrival);
+    assert!(!stream.receiver.received.contains_key(&predecessor));
+    assert_eq!(stream.receiver.received.get(&next), Some(&arrival));
+    for ms in (0..=56).step_by(4) {
+        stream.tick(arrival + Duration::from_millis(ms));
+    }
+    assert_eq!(
+        stream.receiver.talk.as_ref().map(|talk| talk.id),
+        Some(grant)
+    );
+    let resumed = audio.read_span(&mut samples).unwrap();
+    assert_eq!(resumed.frames, samples.len());
+    assert_eq!(resumed.span.source_start, first.span.source_start + FRAMES);
+    assert_eq!(
+        resumed.span.born_ns,
+        Some(stream.endpoint.clock.at_ns(arrival))
+    );
+    assert_eq!(stream.receiver.last_timestamp_end, Some(next + FRAMES));
+    assert!(audio.peek_span().is_none());
+}
+
+#[tokio::test]
 async fn a_full_control_channel_cannot_create_a_grant_or_rtp_reference() {
     let mut stream = Stream::open().await;
     let now = Instant::now();
@@ -236,6 +448,20 @@ async fn renewing_a_lease_cannot_extend_the_age_of_queued_or_decoded_audio() {
         assert_eq!(audio.peek_span().is_some(), decoded);
         assert!(!stream.endpoint.ingress.radio_keyed());
     }
+}
+
+#[test]
+fn wall_clock_loss_and_rtp_discontinuities_have_distinct_limits() {
+    let second = u64::from(CLOCK_HZ);
+    assert!(!short_loss(MAX_RTP_GAP - 1, MAX_MEDIA_AGE));
+    assert!(!short_loss(
+        MAX_RTP_GAP,
+        MAX_MEDIA_AGE - Duration::from_nanos(1)
+    ));
+    assert!(short_loss(MAX_RTP_GAP, MAX_MEDIA_AGE));
+    assert!(short_loss(2 * MAX_RTP_GAP, MAX_MEDIA_AGE));
+    assert!(!short_loss(2 * MAX_RTP_GAP + 1, MAX_MEDIA_AGE));
+    assert!(!short_loss(second, SILENCE_TIMEOUT));
 }
 
 #[tokio::test]

@@ -1000,8 +1000,15 @@ impl Station for FixtureStation {
         };
         observation.graph_generation = grant.generation;
         let offer = grant.offer(&station_side).unwrap();
-        let (route, endpoint, _) =
-            AudioRoute::accept(&worker_side, grant, direction, request.closed.clone()).unwrap();
+        let (peer, release) = tokio::net::UnixStream::pair().unwrap();
+        let (route, endpoint, _) = AudioRoute::accept(
+            &worker_side,
+            grant,
+            direction,
+            request.closed.clone(),
+            (direction == Direction::Transceive).then_some(release),
+        )
+        .unwrap();
         let (mut owner, local) = offer.confirm().unwrap();
         let events = owner.open_events().unwrap();
         let (routes, sender) = MediaRoutes::open(request.closed);
@@ -1009,7 +1016,7 @@ impl Station for FixtureStation {
         let disconnect = self.0.clone();
         tokio::spawn(async move {
             let server = async move {
-                let _channels = (local, events);
+                let _channels = (local, events, peer);
                 tokio::select! {
                     _ = run_owner(owner) => {},
                     _ = disconnect.notified() => {},

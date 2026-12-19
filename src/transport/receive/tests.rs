@@ -546,8 +546,15 @@ async fn a_mute_between_ticks_retires_the_talk_and_its_decoded_suffix() {
         expires: now_ns() + 2_000_000_000,
     };
     let offer = grant.offer(&a).unwrap();
-    let (_route, mut endpoint, control) =
-        AudioRoute::accept(&b, grant, Direction::Transceive, Arc::default()).unwrap();
+    let (_peer, release) = tokio::net::UnixStream::pair().unwrap();
+    let (_route, mut endpoint, control) = AudioRoute::accept(
+        &b,
+        grant,
+        Direction::Transceive,
+        Arc::default(),
+        Some(release),
+    )
+    .unwrap();
     let _station_audio = offer.confirm().unwrap();
 
     let now = Instant::now();
@@ -742,9 +749,46 @@ async fn sender_clock_anchor_qualifies_lease_until_expiry_or_source_change() {
     renew(&mut receiver, lease, now);
     let expiry = now + KEY_LIFETIME;
     assert_eq!(receiver.deadline(), Some(expiry));
-    let later = now + Duration::from_millis(20);
-    renew(&mut receiver, lease, later);
+    let duplicate = now + Duration::from_millis(20);
+    renew(&mut receiver, lease, duplicate);
     assert_eq!(receiver.deadline(), Some(expiry));
+
+    // Clock-free sample suspension retains the grant and anchor, but retires
+    // old ingress descriptors and queued decoder work before a fresh renewal.
+    let queued_end = lease.start.0 + 1;
+    receiver.talk.as_mut().unwrap().admitted_end = Some(queued_end);
+    receiver.talk.as_mut().unwrap().last_original = Some(now);
+    receiver.received.insert(lease.start.0, now);
+    let prior_epoch = endpoint.ingress.receive_epoch();
+    let hard_stop = endpoint.ingress.gate.hard_stop.load(Ordering::Acquire);
+    receiver.expire(expiry, &endpoint).unwrap();
+    assert_eq!(receiver.deadline(), Some(now + SILENCE_TIMEOUT));
+    assert!(receiver.received.is_empty());
+    assert!(receiver.waiting.is_none());
+    assert_eq!(receiver.last_timestamp_end, Some(queued_end));
+    assert_eq!(receiver.talk.as_ref().unwrap().next_rtp, None);
+    assert_ne!(endpoint.ingress.receive_epoch(), prior_epoch);
+    assert_eq!(
+        endpoint.ingress.gate.hard_stop.load(Ordering::Acquire),
+        hard_stop
+    );
+
+    let later = now + Duration::from_millis(350);
+    renew(&mut receiver, lease, later);
+    assert_eq!(receiver.deadline(), Some(now + SILENCE_TIMEOUT));
+    renew(
+        &mut receiver,
+        Lease {
+            sequence: Coordinate(2),
+            ..lease
+        },
+        later,
+    );
+    assert_eq!(receiver.deadline(), Some(later + KEY_LIFETIME));
+    let talk = receiver.talk.as_ref().unwrap();
+    assert_eq!(talk.fresh_after, Some(later));
+    assert_eq!(talk.resume_floor, Some(queued_end));
+    assert_eq!(talk.reference.as_ref(), Some(&reference));
 
     anchor(
         &mut receiver,
@@ -763,10 +807,6 @@ async fn sender_clock_anchor_qualifies_lease_until_expiry_or_source_change() {
     assert_eq!(receiver.deadline(), Some(later + INITIAL_KEY_WAIT));
     let expired = Coordinate(receiver.talk.as_ref().unwrap().id);
     let at = later + INITIAL_KEY_WAIT;
-    receiver.expire(at, &endpoint).unwrap();
-    assert_eq!(receiver.deadline(), None);
-    assert_eq!(receiver.receive_status().key(), Some(false));
-
     let calibration = |epoch| {
         Control::Anchor {
             reference: Reference {
@@ -777,6 +817,25 @@ async fn sender_clock_anchor_qualifies_lease_until_expiry_or_source_change() {
         .encode()
         .unwrap()
     };
+    // A sender clock and a fresh lease cannot substitute for real RTP.
+    let before = at - Duration::from_millis(10);
+    receiver
+        .control(&calibration(expired), &endpoint, &mut station, before)
+        .unwrap();
+    renew(
+        &mut receiver,
+        Lease {
+            grant: expired,
+            epoch: expired,
+            ..lease
+        },
+        before,
+    );
+    assert_eq!(receiver.deadline(), Some(at));
+    receiver.expire(at, &endpoint).unwrap();
+    assert_eq!(receiver.deadline(), None);
+    assert_eq!(receiver.receive_status().key(), Some(false));
+
     // Capture calibration can complete after the talk it describes has expired.
     receiver
         .control(&calibration(expired), &endpoint, &mut station, at)
@@ -983,9 +1042,14 @@ fn observations_follow_the_exact_capture_lease_and_latest_window() {
         id: 2,
         input: Arc::default(),
         start_deadline: now + INITIAL_KEY_WAIT,
+        last_original: None,
         observed: true,
         watermark: None,
         gate,
+        sample_open: true,
+        admitted_end: None,
+        resume_floor: None,
+        fresh_after: None,
         reference: None,
         next_rtp: None,
         last_observation: None,

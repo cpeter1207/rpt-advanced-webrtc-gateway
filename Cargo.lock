@@ -857,7 +857,7 @@ dependencies = [
 
 [[package]]
 name = "rpt-advanced-webrtc-gateway"
-version = "0.1.0-alpha3"
+version = "0.1.0-alpha4"
 dependencies = [
  "libloading",
  "ring",

@@ -763,7 +763,7 @@ fn transport_is_inactive_after_the_last_station_owner_is_dropped() {
     let key = session_key();
     let station: Arc<dyn Station> = Arc::new(TrialStation::default());
     let (_, _, offer, _) = audio_offer(webrtc::transport(now), webrtc::Direction::SendRecv, None);
-    let (_, authorization) = watch::channel(Authorization {
+    let (owner, authorization) = watch::channel(Authorization {
         until,
         ice_generation: key.ice_generation,
     });
@@ -793,6 +793,22 @@ fn transport_is_inactive_after_the_last_station_owner_is_dropped() {
     };
 
     assert!(start.active_at(now, until));
+    assert!(matches!(start.channel_end(key, until), MediaEnd::PeerClose));
+    assert!(matches!(start.channel_end(key, now), MediaEnd::Retired));
+    // Restart publishes the next generation before it fences the old gate.
+    let mut next = key;
+    next.ice_generation += 1;
+    owner.send_replace(Authorization {
+        until,
+        ice_generation: next.ice_generation,
+    });
+    assert!(matches!(start.channel_end(key, until), MediaEnd::Retired));
+    assert!(matches!(
+        start.channel_end(next, until),
+        MediaEnd::PeerClose
+    ));
+    start.media_closed.store(true, Ordering::Release);
+    assert!(matches!(start.channel_end(next, until), MediaEnd::Retired));
     drop(station);
     assert!(!start.active_at(now, until));
 }
@@ -1018,5 +1034,64 @@ fn suspended_browser_loses_its_attached_route_before_authorization_expires() {
         assert!(Instant::now() < until);
         assert_eq!(ctx.sessions.renew(key, until), Err(Fault::Gone));
         assert!(browser.connection_state().secure_connected());
+    });
+}
+
+#[test]
+fn closing_live_control_retires_station_and_notifies_the_peer() {
+    trial(async |ctx, browser| {
+        let control = ctx.ready(browser).await;
+        let key = ctx.key;
+        let status = ctx.running().observation.clone();
+        // Keep the real grant, leased Opus and sender feedback running up to the reset.
+        let resume = observe_sender_rate(browser, ctx.mid, &status, key, None)
+            .await
+            .unwrap();
+        assert!(status.lock().unwrap().sender_rate.is_some());
+        let station = ctx.engine.as_ref().unwrap();
+        let gate = station.gate.lock().unwrap().clone().unwrap();
+        assert_eq!(gate.hard_stop.load(Ordering::Acquire), 0);
+        assert!(browser.connection_state().secure_connected());
+        let wait = Duration::from_secs(5);
+        let until = ctx.running().authorization.borrow().until;
+        assert!(Instant::now() + wait < until);
+
+        browser.close_channel(control);
+        resume.send(()).unwrap();
+        // ChannelClose can be entirely local. Keep driving the browser without
+        // closing its RTC and require a peer-visible transport shutdown too.
+        let peer = tokio::time::timeout(wait, async {
+            loop {
+                if matches!(browser.next_event().await.unwrap(), Event::Closed) {
+                    break;
+                }
+            }
+        });
+        let ((), observed) = tokio::join!(
+            require_station_transport_closed(&mut ctx.sessions, key, wait),
+            peer
+        );
+        observed.expect("station retired without notifying the connected browser");
+        assert!(!browser.connection_state().secure_connected());
+        assert!(Instant::now() < until);
+        assert_eq!(ctx.sessions.renew(key, until), Err(Fault::Gone));
+    });
+}
+
+#[test]
+fn local_channel_reset_does_not_hide_transport_shutdown() {
+    trial(async |ctx, browser| {
+        let control = ctx.ready(browser).await;
+        let until = ctx.running().authorization.borrow().until;
+        // Leave the local ChannelClose queued. Its delivery must not end the
+        // drain before the peer can receive the transport shutdown.
+        browser.close_channel(control);
+        tokio::time::timeout(Duration::from_millis(250), browser.drain_close())
+            .await
+            .expect("local shutdown must not wait for the peer")
+            .unwrap();
+        let wait = Duration::from_secs(5);
+        require_station_transport_closed(&mut ctx.sessions, ctx.key, wait).await;
+        assert!(Instant::now() < until);
     });
 }

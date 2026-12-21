@@ -535,6 +535,11 @@ struct Start {
     restart_basis: IceRestartBasis,
 }
 
+enum MediaEnd {
+    Retired,
+    PeerClose,
+}
+
 impl Start {
     fn active_at(&self, now: Instant, wake: Instant) -> bool {
         now < wake
@@ -547,6 +552,19 @@ impl Start {
         let until = self.authorization.borrow().until;
         let until = relay_expiry.map_or(until, |expiry| expiry.min(until));
         self.active_at(now, until) && !self.media_closed.load(Ordering::Acquire)
+    }
+
+    fn channel_end(&self, key: WorkKey, wake: Instant) -> MediaEnd {
+        // A restart or revocation may have won while the event was being selected.
+        let authority = self.authorization.borrow();
+        if authority.ice_generation == key.ice_generation
+            && self.active_at(Instant::now(), wake.min(authority.until))
+            && !self.media_closed.load(Ordering::Acquire)
+        {
+            MediaEnd::PeerClose
+        } else {
+            MediaEnd::Retired
+        }
     }
 }
 
@@ -581,10 +599,14 @@ async fn serve(session: Start, rtc: webrtc::Rtc, answer: SecretBytes) -> Result<
     report_candidate(&session.receipts, key, sequence, None)?;
     session.progress.store(2, Ordering::Release);
     let outcome = media(session, &mut driver, relay_expiry).await;
-    let _ = driver
-        .close_relay(Instant::now() + Duration::from_millis(250))
-        .await;
-    outcome
+    // The endpoint and station receipts have already been dropped. Share
+    // the existing withdrawal budget and never wait for a remote reply.
+    let deadline = Instant::now() + Duration::from_millis(250);
+    if let Ok(MediaEnd::PeerClose) = outcome {
+        let _ = tokio::time::timeout_at(deadline.into(), driver.drain_close()).await;
+    }
+    let _ = driver.close_relay(deadline).await;
+    outcome.map(|_| ())
 }
 
 fn report_candidates(
@@ -706,7 +728,7 @@ async fn media(
     mut session: Start,
     driver: &mut UdpDriver,
     relay_expiry: Option<Instant>,
-) -> Result<(), ()> {
+) -> Result<MediaEnd, ()> {
     let mut key = session.key;
     let mut channels = DataChannels {
         ids: [None; 2],
@@ -760,14 +782,14 @@ async fn media(
                 && !session.media_closed.load(Ordering::Acquire)
                 && !driver.connection_state().secure_connected())
         {
-            return Ok(());
+            return Ok(MediaEnd::Retired);
         }
         let lease_wakeup = input
             .as_ref()
             .and_then(receive::Receiver::deadline)
             .unwrap_or(wake);
         tokio::select! {
-            _ = sleep_until(wake.into()) => return Ok(()),
+            _ = sleep_until(wake.into()) => return Ok(MediaEnd::Retired),
             result = wait_for_lease(lease_wakeup, &mut input, &mut attachment), if lease_wakeup < wake => result?,
             authorized = session.authorization.changed() => authorized.map_err(|_| ())?,
             command = session.commands.recv() => match command.ok_or(())? {
@@ -818,7 +840,7 @@ async fn media(
                     if session.authorization.borrow().ice_generation > key.ice_generation {
                         continue;
                     }
-                    return Ok(());
+                    return Ok(MediaEnd::Retired);
                 }
                 let Some(track) = track else { continue };
                 if let Some(routes) = &mut routes {
@@ -829,7 +851,7 @@ async fn media(
                         if session.authorization.borrow().ice_generation > key.ice_generation {
                             continue;
                         }
-                        return Ok(());
+                        return Ok(MediaEnd::Retired);
                     }
                     if let Some(next) = routes.take() {
                         if let Some(input) = &mut input {
@@ -857,7 +879,7 @@ async fn media(
                         #[cfg(test)]
                         playout_tests::wait_at_transport_checkpoint(key, playout_tests::Checkpoint::PacedEndpoint).await;
                         if !session.active_at(Instant::now(), wake) {
-                            return Ok(());
+                            return Ok(MediaEnd::Retired);
                         }
                         if let Some(input) = &mut input {
                             input.tick(Instant::now(), endpoint)?;
@@ -869,7 +891,7 @@ async fn media(
                 {
                     #[cfg(test)]
                     playout_tests::wait_at_transport_checkpoint(key, playout_tests::Checkpoint::StationOwner).await;
-                    let Some(engine) = session.station.upgrade() else { return Ok(()) };
+                    let Some(engine) = session.station.upgrade() else { return Ok(MediaEnd::Retired) };
                     let station = session.station_generation;
                     let revision = session.revision.clone();
                     let direction=session.direction;
@@ -893,7 +915,7 @@ async fn media(
                     }
                     // Failed admission can close its own media grant as it unwinds.
                     let admitted = result.map_err(|_| ())?;
-                    if !session.active_at(Instant::now(),wake) { return Ok(()); }
+                    if !session.active_at(Instant::now(),wake) { return Ok(MediaEnd::Retired); }
                     #[cfg(test)]
                     playout_tests::wait_at_transport_checkpoint(key, playout_tests::Checkpoint::AdmissionResult).await;
                     if !session.media_closed.load(Ordering::Acquire) {
@@ -972,8 +994,10 @@ async fn media(
                             })?;
                         }
                     }
-                    Event::ChannelClose(id) if channels.ids.contains(&Some(id)) => return Ok(()),
-                    Event::Closed => return Ok(()),
+                    Event::ChannelClose(id) if channels.ids.contains(&Some(id)) => {
+                        return Ok(session.channel_end(key, wake));
+                    }
+                    Event::Closed => return Ok(MediaEnd::Retired),
                     _ => {}
                 }
             }

@@ -708,14 +708,16 @@ impl UdpDriver {
         result
     }
 
-    async fn next_transport_event(&mut self) -> io::Result<Event> {
-        // The ICE agent needs its first tick before it can request a deadline.
-        // A passive TURN path may receive nothing until its first check creates permission.
-        if std::mem::take(&mut self.initial_tick) {
-            self.rtc
-                .handle_input(Input::Timeout(Instant::now()))
-                .map_err(|_| invalid_transport())?;
-        }
+    // A channel event can precede its queued SCTP response. Close RTP
+    // first to discard unsent media, then deliver only local shutdown
+    // output. Never process another input or publish another event.
+    pub(crate) async fn drain_close(&mut self) -> io::Result<()> {
+        self.rtc.close().map_err(|_| invalid_transport())?;
+        while self.local_output().await?.is_continue() {}
+        Ok(())
+    }
+
+    async fn local_output(&mut self) -> io::Result<std::ops::ControlFlow<Instant, Event>> {
         loop {
             if let Some(leg) = &mut self.direct
                 && let Some(packet) = &leg.pending
@@ -730,13 +732,26 @@ impl UdpDriver {
             {
                 self.relay_failed(error)?;
             }
-            let rtc_deadline = match self.rtc.poll_output().map_err(|_| invalid_transport())? {
-                Output::Event(event) => return Ok(event),
-                Output::Transmit(packet) => {
-                    self.route(packet)?;
-                    continue;
-                }
-                Output::Timeout(deadline) => deadline,
+            match self.rtc.poll_output().map_err(|_| invalid_transport())? {
+                Output::Event(event) => return Ok(std::ops::ControlFlow::Continue(event)),
+                Output::Transmit(packet) => self.route(packet)?,
+                Output::Timeout(deadline) => return Ok(std::ops::ControlFlow::Break(deadline)),
+            }
+        }
+    }
+
+    async fn next_transport_event(&mut self) -> io::Result<Event> {
+        // The ICE agent needs its first tick before it can request a deadline.
+        // A passive TURN path may receive nothing until its first check creates permission.
+        if std::mem::take(&mut self.initial_tick) {
+            self.rtc
+                .handle_input(Input::Timeout(Instant::now()))
+                .map_err(|_| invalid_transport())?;
+        }
+        loop {
+            let rtc_deadline = match self.local_output().await? {
+                std::ops::ControlFlow::Continue(event) => return Ok(event),
+                std::ops::ControlFlow::Break(deadline) => deadline,
             };
             let relay_deadline = if let Some(leg) = &mut self.relay {
                 let receipt =
